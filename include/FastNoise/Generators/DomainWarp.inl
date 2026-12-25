@@ -103,38 +103,26 @@ namespace FastNoise
             return HashPrimesHB( seed ^ primed );
         }
 
-        template<typename I, typename... F>
-        FS_FORCEINLINE static auto Corner( I hash, F... )
+        // A random vector, every axis in [-2^31, 2^31]. An axis has a field of hash bits, shifted to the top of a signed integer. The
+        // bits below only add a little noise. The low half of the hash repeats every few cells, it is only used mixed with the high half
+        template<typename I, typename F>
+        FS_FORCEINLINE static auto Corner( I hash, F, F )
         {
-            return RandomVector( hash, std::index_sequence_for<F...>{} );
+            return std::array{ FS::Convert<float>( hash ^ ( hash << 16 ) ), FS::Convert<float>( hash ) };
         }
 
-        template<typename I, size_t... AXIS>
-        FS_FORCEINLINE static auto RandomVector( I hash, std::index_sequence<AXIS...> )
+        template<typename I, typename F>
+        FS_FORCEINLINE static auto Corner( I hash, F, F, F )
         {
-            return std::array{ DecodeAxis<sizeof...( AXIS ), AXIS>( hash )... };
+            hash ^= FS::BitShiftRightZeroExtend( hash, 16 );
+            return std::array{ FS::Convert<float>( hash << 22 ), FS::Convert<float>( hash << 11 ), FS::Convert<float>( hash ) };
         }
 
-        // The hash is split into one field of bits per axis, from 0 to kMax<D>
-        template<int D>
-        static constexpr int kShift = ( 32 + D - 1 ) / D;
-        template<int D>
-        static constexpr int kMax = ( 1 << ( 32 - kShift<D> * ( D - 1 ) ) ) - 1;
-
-        // Not all compilers drop a shift by 0 or the redundant mask of the top field
-        template<int D, int AXIS, typename I>
-        FS_FORCEINLINE static auto DecodeAxis( I hash )
+        template<typename I, typename F>
+        FS_FORCEINLINE static auto Corner( I hash, F, F, F, F )
         {
-            if constexpr( AXIS > 0 ) hash = FS::BitShiftRightZeroExtend( hash, kShift<D> * AXIS );
-            if constexpr( AXIS < D - 1 ) hash &= I( kMax<D> );
-            return FS::Convert<float>( hash );
-        }
-
-        // From [0, kMax<D>] to [-1, 1]
-        template<typename F, size_t D, size_t... AXIS>
-        FS_FORCEINLINE static std::array<F, D> Normalise( const std::array<F, D>& vector, std::index_sequence<AXIS...> )
-        {
-            return { Fused::FMulSub( vector[AXIS], F( 2.0f / kMax<D> ), F( 1 ) )... };
+            I square = hash * hash;
+            return std::array{ FS::Convert<float>( square ), FS::Convert<float>( square << 8 ), FS::Convert<float>( hash << 8 ), FS::Convert<float>( hash ) };
         }
     };
 }
@@ -154,7 +142,11 @@ public:
     template<typename... P>
     FS_FORCEINLINE std::array<float32v, sizeof...( P )> WarpVector( int32v seed, P... pos ) const
     {
-        std::index_sequence_for<P...> axis;
-        return WarpGradientLattice::Normalise( GenLattice<WarpGradientLattice>( seed, { pos... }, axis ), axis );
+        auto vector = GenLattice<WarpGradientLattice>( seed, { pos... }, std::index_sequence_for<P...>{} );
+        for( float32v& v : vector )
+        {
+            v *= float32v( 1 / kValueBounds );
+        }
+        return vector;
     }
 };
