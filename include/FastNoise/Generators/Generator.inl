@@ -62,6 +62,68 @@ public:
     }
 #endif
 
+    // GenAbi<P...> is how a static Gen function takes the seed and the positions P, all two native registers wide, so that they
+    // travel in vector registers: Entry<GEN> is the function of a generator, Fn points to it and is called with whole values
+
+    // One argument per value: int32v/float32v themselves, or a GenNative of each
+    template<typename SEED, typename... POS>
+    struct GenAbiWhole
+    {
+        using Fn = GenResult( FS_VECTORCALL* )( const DispatchClass*, SEED, POS... );
+
+        template<typename GEN>
+        static GenResult FS_VECTORCALL Entry( const DispatchClass* gen, SEED seed, POS... pos )
+        {
+            return ToGenResult( static_cast<const GEN*>( gen )->GenT( int32v( seed ), float32v( pos )... ) );
+        }
+    };
+
+    template<typename T>
+    using GenHalf = typename T::DoubledType::NativeType;
+
+    template<typename T>
+    struct GenNative
+    {
+        GenHalf<T> v0, v1;
+
+        FS_FORCEINLINE GenNative( const T& v ) : v0( v.v0.GetNative() ), v1( v.v1.GetNative() ) { }
+        FS_FORCEINLINE operator T() const { return T( v0, v1 ); }
+    };
+
+    // Two arguments per value. The seed is last, in 4D the positions fill the 8 vector argument registers of SysV
+    template<typename... P>
+    struct GenAbiHalves
+    {
+        struct Fn
+        {
+            GenResult( FS_VECTORCALL* entry )( const DispatchClass*, GenHalf<P>..., GenHalf<P>..., GenHalf<int32v>, GenHalf<int32v> );
+
+            FS_FORCEINLINE GenResult operator()( const DispatchClass* gen, int32v seed, P... pos ) const
+            {
+                return entry( gen, pos.v0.GetNative()..., pos.v1.GetNative()..., seed.v0.GetNative(), seed.v1.GetNative() );
+            }
+        };
+
+        template<typename GEN>
+        static GenResult FS_VECTORCALL Entry( const DispatchClass* gen, GenHalf<P>... pos0, GenHalf<P>... pos1, GenHalf<int32v> seed0, GenHalf<int32v> seed1 )
+        {
+            return ToGenResult( static_cast<const GEN*>( gen )->GenT( int32v( seed0, seed1 ), P( pos0, pos1 )... ) );
+        }
+    };
+
+#if FASTSIMD_CURRENT_ARCH_IS( WASM ) || ( FASTSIMD_CURRENT_ARCH_IS( X86 ) && defined( __GNUC__ ) && !defined( __clang__ ) )
+    // wasm32 and SysV pass a struct of two registers through memory
+    template<typename... P>
+    using GenAbi = GenAbiHalves<P...>;
+#elif defined( _MSC_VER ) && !defined( __clang__ ) && defined( __AVX512F__ )
+    // FastSIMD's 512 bit registers have a copy constructor on MSVC, so it passes a struct of them by reference to a copy
+    template<typename... P>
+    using GenAbi = GenAbiWhole<GenNative<int32v>, GenNative<P>...>;
+#else
+    template<typename... P>
+    using GenAbi = GenAbiWhole<int32v, P...>;
+#endif
+
     // pos: a float32v per axis
     template<typename... P>
     FS_FORCEINLINE float32v Gen( int32v seed, P... pos ) const
@@ -86,15 +148,25 @@ protected:
     template<typename GEN>
     void SetGenFns()
     {
-        mGenFns = { &GenFn<GEN, float32v, float32v>, &GenFn<GEN, float32v, float32v, float32v>, &GenFn<GEN, float32v, float32v, float32v, float32v> };
+        std::get<0>( mGenFns ) = { &GenAbi<float32v, float32v>::template Entry<GEN> };
+        std::get<1>( mGenFns ) = { &GenAbi<float32v, float32v, float32v>::template Entry<GEN> };
+        std::get<2>( mGenFns ) = { &GenAbi<float32v, float32v, float32v, float32v>::template Entry<GEN> };
         mGenBlockFns = &kGenBlockFns<GEN>;
     }
 
 private:
+    // The generator's value for its own block functions. wasm32 returns GenResult through memory, so it's evaluated inline there.
+    // MSVC AVX512 inlines an Entry that takes GenNative far less often (cellular grids up to 1.14x slower), it gets one with whole values
     template<typename GEN, typename... P>
-    static GenResult FS_VECTORCALL GenFn( const DispatchClass* gen, int32v seed, P... pos )
+    static FS_FORCEINLINE GenResult GenFn( const DispatchClass* gen, int32v seed, P... pos )
     {
+#if FASTSIMD_CURRENT_ARCH_IS( WASM )
         return ToGenResult( static_cast<const GEN*>( gen )->GenT( seed, pos... ) );
+#elif defined( __GNUC__ ) && !defined( __clang__ )
+        return typename GenAbi<P...>::Fn{ &GenAbi<P...>::template Entry<GEN> }( gen, seed, pos... );
+#else
+        return GenAbiWhole<int32v, P...>::template Entry<GEN>( gen, seed, pos... );
+#endif
     }
 
     // Stores the generator's value at the positions to dst, by calling GenFn for its GEN
@@ -147,7 +219,7 @@ private:
     }
 
     template<typename... P>
-    using GenFnPtr = GenResult( FS_VECTORCALL* )( const DispatchClass*, int32v, P... );
+    using GenFnPtr = typename GenAbi<P...>::Fn;
 
     std::tuple<GenFnPtr<float32v, float32v>, GenFnPtr<float32v, float32v, float32v>, GenFnPtr<float32v, float32v, float32v, float32v>> mGenFns; // 2D, 3D, 4D
 
