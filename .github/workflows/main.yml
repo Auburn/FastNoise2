@@ -7,7 +7,7 @@ on:
   push:
     branches: [master]
   pull_request:
-    branches: [master,NewFastSIMD]
+    branches: [master,NewFastSIMD,perf,'perf-*','perf-*/**','seed-*/**']
   release:
     types: [published]
 
@@ -80,6 +80,10 @@ jobs:
    
     - name: 'CMake Install Release'
       run: cmake --build ${{ github.workspace }}/release --config Release --target install
+
+    - name: 'Test'
+      if: matrix.name != 'Emscripten-WASM'
+      run: ctest --test-dir ${{ github.workspace }}/release -C Release --output-on-failure
 
     - if: runner.os != 'Windows' && matrix.name != 'Emscripten-WASM' 
       run: chmod +x ${{ github.workspace }}/install/FastNoise2/bin/NodeEditor

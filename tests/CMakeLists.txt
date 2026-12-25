@@ -27,3 +27,14 @@ set_target_properties(FastNoiseCpp11Test PROPERTIES CXX_STANDARD 11)
 target_link_libraries(FastNoiseCpp11Test
     FastNoise
 )
+
+
+add_executable(FastNoiseConsistency
+    "FastNoiseConsistency.cpp"
+)
+
+target_link_libraries(FastNoiseConsistency
+    FastNoise
+)
+
+add_test(NAME FastNoiseConsistency COMMAND FastNoiseConsistency)
