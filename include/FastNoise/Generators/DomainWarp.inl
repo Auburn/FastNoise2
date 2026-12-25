@@ -9,7 +9,7 @@ class FastSIMD::DispatchClass<DomainWarp, SIMD> : public virtual DomainWarp, pub
     using GenResult = typename DispatchClass<Generator, SIMD>::GenResult;
 
     // Each final warp class implements WarpVector( seed, x, y[, z[, w]] ): the warp vector at scaled positions as a std::array,
-    // every axis in [-1, 1] except for a case of DomainWarpSimplex, see SimplexWarpVector(). Seed offset, amplitude, axis scale and strength are the same for all of them and only applied here.
+    // every axis in [-1, 1]. Seed offset, amplitude, axis scale and strength are the same for all of them and only applied here.
     // Adds the scaled vector to the positions in out and returns its squared length before scaling
     template<typename WARP, typename... P>
     static GenResult FS_VECTORCALL WarpFn( const DispatchClass* warp, float32v* out, int32v seed, float32v warpAmp, P... pos )

@@ -31,11 +31,11 @@ namespace FastNoise
         return { (std::uint8_t)( component == 0 ? 0 : component > 0 ? 0x40 : 0xC0 )... };
     }
 
-    // table[index % N], as float
-    template<typename F, typename I, size_t N>
-    FS_FORCEINLINE static F LookUpDoubled( const std::array<std::uint8_t, N>& table, I index )
+    // table[index % 32], as float
+    template<typename F, typename I>
+    FS_FORCEINLINE static F LookUpDoubled( const std::array<std::uint8_t, 32>& table, I index )
     {
-        return FS::Cast<float>( LookUpBytes<N>( table.data(), ( ( index & I( N - 1 ) ) << 24 ) | I( 0x00FFFFFF ) ) );
+        return FS::Cast<float>( LookUpBytes( table.data(), ( ( index & I( 31 ) ) << 24 ) | I( 0x00FFFFFF ) ) );
     }
 
     // -1 if BIT (0 or 1) of the index is set, else 1. Needs AVX2, there a multiply-add with it is faster than FlipSign() and an add
@@ -78,14 +78,7 @@ namespace FastNoise
         // ( 1, 1+R2 ) ( 1, -1-R2 ) ( -1, 1+R2 ) ( -1, -1-R2 )
         hash >>= 32 - 3;
 
-        if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
-        {
-            F gX = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hash, FS::Constant<float>( 1 + kRoot2f, -1 - kRoot2f, 1 + kRoot2f, -1 - kRoot2f, 1, -1, 1, -1, 1 + kRoot2f, -1 - kRoot2f, 1 + kRoot2f, -1 - kRoot2f, 1, -1, 1, -1 ) );
-            F gY = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hash, FS::Constant<float>( 1, 1, -1, -1, 1 + kRoot2f, 1 + kRoot2f, -1 - kRoot2f, -1 - kRoot2f, 1, 1, -1, -1, 1 + kRoot2f, 1 + kRoot2f, -1 - kRoot2f, -1 - kRoot2f ) );
-
-            return FS::FMulAdd( gX, fX, fY * gY );
-        }
-        else if constexpr( F::FeatureFlags & ( FastSIMD::FeatureFlag::AVX2 | FastSIMD::FeatureFlag::AARCH64 ) )
+        if constexpr( F::FeatureFlags & ( FastSIMD::FeatureFlag::AVX2 | FastSIMD::FeatureFlag::AARCH64 ) )
         {
             static constexpr float kX[] = { 1 + kRoot2f, -1 - kRoot2f, 1 + kRoot2f, -1 - kRoot2f, 1, -1, 1, -1 };
             static constexpr float kY[] = { 1, 1, -1, -1, 1 + kRoot2f, 1 + kRoot2f, -1 - kRoot2f, -1 - kRoot2f };

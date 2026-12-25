@@ -33,8 +33,6 @@ namespace FastNoise
     static constexpr float kValueBounds = 2147483648.f;
     static constexpr float kRoot2f = kRoot2;
     static constexpr float kRoot3f = kRoot3;
-    static constexpr float kSkew2f = kSkew2;
-    static constexpr float kSkew4f = kSkew4;
 
     // Multiply-adds for the noises and warps, one instruction on AArch64. FS::FMulAdd is a multiply and an add there and clang often
     // leaves them apart, Perlin 4D is 12% slower that way on an Apple M1 Pro.
@@ -53,47 +51,37 @@ namespace FastNoise
         {
             return FS::NativeExec<F>( []( auto x, auto y, auto z ) { return vfmsq_f32( z, x, y ); }, a, b, c );
         }
-
-        template<typename F>
-        FS_FORCEINLINE static F FMulSub( const F& a, const F& b, const F& c )
-        {
-            return Fused::FMulAdd( a, b, -c );
-        }
 #else
         using FS::FMulAdd;
-        using FS::FMulSub;
         using FS::FNMulAdd;
 #endif
     }
 
-    // AArch64 only: the 4 bytes in every lane of indices each select a byte of a table with N bytes, or 0 if they are past it
-    template<size_t N, typename I>
+    // AArch64 only: the 4 bytes in every lane of indices each select a byte of a 32 byte table, or 0 if they are past it
+    template<typename I>
     FS_FORCEINLINE static I LookUpBytes( const void* table, const I& indices )
     {
         return FS::NativeExec<I>( []( auto t, auto i )
         {
-            auto b = vreinterpretq_u8_s32( i );
-            if constexpr( N == 16 ) return vreinterpretq_s32_u8( vqtbl1q_u8( vld1q_u8( t ), b ) );
-            else if constexpr( N == 32 ) return vreinterpretq_s32_u8( vqtbl2q_u8( vld1q_u8_x2( t ), b ) );
-            else return vreinterpretq_s32_u8( vqtbl4q_u8( vld1q_u8_x4( t ), b ) );
+            return vreinterpretq_s32_u8( vqtbl2q_u8( vld1q_u8_x2( t ), vreinterpretq_u8_s32( i ) ) );
         }, (const std::uint8_t*)table, indices );
     }
 
-    // table[index % N] for every lane. N is 8 on AVX2, 16 on AVX512 and either on AArch64
-    template<typename F, typename I, size_t N>
-    FS_FORCEINLINE static F LookUp( const float ( &table )[N], const I& index )
+    // table[index % 8] for every lane. Needs AVX2 or AArch64
+    template<typename F, typename I>
+    FS_FORCEINLINE static F LookUp( const float ( &table )[8], const I& index )
     {
-        if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
+        if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_DQ )
         {
-            return FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), index, FS::Load<N, F::FeatureFlags>( table ) );
+            return FS::NativeExec<F>( []( auto i, auto t ) { return _mm512_permutexvar_ps( i, _mm512_broadcast_f32x8( t ) ); }, index, FS::Load<8, F::FeatureFlags>( table ) );
         }
         else if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX2 )
         {
-            return FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Load<N, F::FeatureFlags>( table ), index );
+            return FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Load<8, F::FeatureFlags>( table ), index );
         }
         else
         {
-            return FS::Cast<float>( LookUpBytes<N * 4>( table, ( index & I( N - 1 ) ) * I( 0x04040404 ) + I( 0x03020100 ) ) );
+            return FS::Cast<float>( LookUpBytes( table, ( index & I( 7 ) ) * I( 0x04040404 ) + I( 0x03020100 ) ) );
         }
     }
 
@@ -126,14 +114,6 @@ namespace FastNoise
 
     // The hash and interpolation helpers are templated on the register type so they also work on the native
     // halves of float32v (.v0/.v1), for generators that evaluate each half separately to reduce register pressure
-
-    template<typename I>
-    FS_FORCEINLINE static I HashPrimes( I key )
-    {
-        key *= I( HashMultiplier::A );
-
-        return ( key >> 15 ) ^ key;
-    }
 
     // Each bit only depends on the key bits up to it: the top bits are the best mixed, the low bits repeat every few cells
     template<typename I>
