@@ -38,62 +38,36 @@ namespace FastNoise
         return FS::Cast<float>( LookUpBytes<N>( table.data(), ( ( index & I( N - 1 ) ) << 24 ) | I( 0x00FFFFFF ) ) );
     }
 
-    template<typename F, typename I>
-    FS_FORCEINLINE static F GetGradientDotPerlin( I hash, F fX, F fY, F fZ )
+    // -1 if BIT (0 or 1) of the index is set, else 1. Needs AVX2, there a multiply-add with it is faster than FlipSign() and an add
+    template<int BIT, typename F, typename I>
+    FS_FORCEINLINE static F IndexSign( I index )
     {
-        hash >>= 32 - 4;
+        constexpr float k1 = BIT == 0 ? -1.0f : 1.0f; // For the bits 01, 10 has the opposite sign
 
         if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
         {
-            F gX = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hash, FS::Constant<float>( 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0 ) );
-            F gY = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hash, FS::Constant<float>( 1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1 ) );
-            F gZ = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hash, FS::Constant<float>( 0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1 ) );
-
-            return FS::FMulAdd( gX, fX, FS::FMulAdd( fY, gY, fZ * gZ ));
-        }
-        else if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AARCH64 )
-        {
-            static constexpr auto kX = DoubledComponents( 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0 );
-            static constexpr auto kY = DoubledComponents( 1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1 );
-            static constexpr auto kZ = DoubledComponents( 0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1 );
-            F gX = LookUpDoubled<F>( kX, hash );
-            F gY = LookUpDoubled<F>( kY, hash );
-            F gZ = LookUpDoubled<F>( kZ, hash );
-
-            return Fused::FMulAdd( gX, fX, Fused::FMulAdd( fY, gY, fZ * gZ ) ) * F( 0.5f );
+            return FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutevar_ps ), FS::Constant<float>( 1, k1, -k1, -1, 1, k1, -k1, -1, 1, k1, -k1, -1, 1, k1, -k1, -1 ), index );
         }
         else
         {
-            I hasha13 = hash & I( 13 );
+            return FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar_ps ), FS::Constant<float>( 1, k1, -k1, -1, 1, k1, -k1, -1 ), index );
+        }
+    }
 
-            // if h > 7 then y, else x
-            typename F::MaskType gt7;
-            if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::SSE41 )
-            {
-                gt7 = FS::Cast<FS::Mask<32>>( hash << 28 );
-            }
-            else
-            {
-                gt7 = hasha13 > I( 7 );
-            }
-            F u = FS::Select( gt7, fY, fX );
+    // The 3D gradients are the corners of a cube ( +-1, +-1, +-1 ), the top bits of the hash are the signs
+    template<typename F, typename I>
+    FS_FORCEINLINE static F GetGradientDotPerlin( I hash, F fX, F fY, F fZ )
+    {
+        hash >>= 32 - 3;
+        fZ = FlipSign( fZ, hash, 2 );
 
-            // if h < 4 then y else if h is 12 or 14 then x else z
-            F v = FS::Select( hasha13 == I( 12 ), fX, fZ );
-            v = FS::Select( hasha13 < I( 2 ), fY, v );
-
-            if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX2 )
-            {
-                // Look up the sign bits as +/-1 and apply them with mul/FMA
-                F h1 = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar_ps ), FS::Constant<float>( 1, -1, 1, -1, 1, -1, 1, -1 ), hash );
-                F h2 = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar_ps ), FS::Constant<float>( 1, 1, -1, -1, 1, 1, -1, -1 ), hash );
-
-                return FS::FMulAdd( v, h2, u * h1 );
-            }
-            else
-            {
-                return FlipSign( u, hash, 0 ) + FlipSign( v, hash, 1 );
-            }
+        if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX2 )
+        {
+            return FS::FMulAdd( IndexSign<0, F>( hash ), fX, FS::FMulAdd( IndexSign<1, F>( hash ), fY, fZ ) );
+        }
+        else
+        {
+            return FlipSign( fX, hash, 0 ) + ( FlipSign( fY, hash, 1 ) + fZ );
         }
     }
 
@@ -173,9 +147,8 @@ namespace FastNoise
 
             if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX2 )
             {
-                // Look up the sign bits as +/-1 and apply them with mul/FMA
-                F aSign = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar_ps ), FS::Constant<float>( 1, -1, 1, -1, 1, -1, 1, -1 ), hash );
-                F bSign = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar_ps ), FS::Constant<float>( 1, 1, -1, -1, 1, 1, -1, -1 ), hash );
+                F aSign = IndexSign<0, F>( hash );
+                F bSign = IndexSign<1, F>( hash );
                 F cSign = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( 1, 1, 1, 1, -1, -1, -1, -1 ), hash );
 
                 return FS::FMulAdd( a, aSign, FS::FMulAdd( b, bSign, c * cSign ) );
