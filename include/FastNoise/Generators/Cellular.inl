@@ -345,6 +345,6 @@ private:
     template<size_t N, size_t... I>
     FS_FORCEINLINE float32v Lookup( int32v seed, const std::array<float32v, N>& point, std::index_sequence<I...> ) const
     {
-        return this->GetSourceValue( mLookup, seed - int32v( -1 ), ( point[I] * float32v( mScale ) )... );
+        return this->GetSourceValue( mLookup, seed + int32v( SeedSteps( 1 ) ), ( point[I] * float32v( mScale ) )... );
     }
 };

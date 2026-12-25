@@ -149,11 +149,11 @@ namespace FastNoise
         const Metadata& GetMetadata() const override;
 
         void SetSource( SmartNodeArg<> gen ) { this->SetSourceMemberVariable( mSource, gen ); }
-        void SetOffset( int value ) { mOffset = value; }
+        void SetOffset( int value ) { mOffset = SeedSteps( value ); }
 
     protected:
         GeneratorSource mSource;
-        int mOffset = 1;
+        int mOffset = SeedSteps( 1 );
     };
 
 #ifdef FASTNOISE_METADATA

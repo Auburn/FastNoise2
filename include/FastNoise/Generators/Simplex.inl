@@ -12,7 +12,7 @@ namespace FastNoise
         template<typename... D>
         FS_FORCEINLINE void operator()( I key, F falloff, D... offset )
         {
-            value = Fused::FMulAdd( falloff, GetGradientDotPerlin( HashPrimes( key ), offset... ), value );
+            value = Fused::FMulAdd( falloff, GetGradientDotPerlin( HashPrimesHB( key ), offset... ), value );
         }
     };
 }

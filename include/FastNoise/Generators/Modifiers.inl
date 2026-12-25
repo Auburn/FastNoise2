@@ -300,7 +300,7 @@ class FastSIMD::DispatchClass<GeneratorCache, SIMD> final : public virtual Gener
             std::int32_t seed[int32v::ElementCount];
             float pos[sizeof...( P )][int32v::ElementCount];
             const void* generator;
-            std::uint32_t call; // See BeginGen
+            std::uint32_t call; // See GenCallCount()
         };
 
         // TLS is not always aligned (compiler bug). Aligned by hand, a vector across two cache lines is slow to load right after it was stored

@@ -16,6 +16,16 @@
 
 namespace FastNoise
 {
+    /** @brief What a seed offset adds to the seed, used by the Seed Offset settings and the octaves of fractals.
+     *
+     *  Steps of a large odd constant: hashes combine the seed with positions by xor and multiplication,
+     *  seeds that only differ in their low bits give correlated noise.
+     */
+    static constexpr int SeedSteps( int steps )
+    {
+        return (int)( (unsigned)steps * 0x9E3779B9u );
+    }
+
     /** @brief Represents a spatial dimension axis used for per-dimension configuration.
      *
      *  Used as a template parameter and array index for configuring node properties

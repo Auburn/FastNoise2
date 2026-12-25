@@ -69,10 +69,11 @@ namespace FastNoise
         return FS::Convert<float>( ( D == 2 ? hash >> 11 : hash ) & int32v( kCellSizeJitterMax<D> ) );
     }
 
-    // The value of a cell that CellularValue outputs, in [-kValueBounds, kValueBounds]
+    // The value of a cell that CellularValue outputs, in [-kValueBounds, kValueBounds]. The top bits of the hash itself are already
+    // a coordinate of the feature point, the top bits of its square depend on all of its bits
     FS_FORCEINLINE static float32v CellValue( int32v hash )
     {
-        return FS::Convert<float>( hash );
+        return FS::Convert<float>( hash * hash );
     }
 
     // Distance of the feature points from their cell's centre, at grid jitter 1

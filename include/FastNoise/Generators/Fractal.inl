@@ -27,7 +27,7 @@ class FastSIMD::DispatchClass<FractalFBm, SIMD> final : public virtual FractalFB
 
         for( int i = 1; i < mOctaves; i++ )
         {
-            seed -= int32v( -1 );
+            seed += int32v( SeedSteps( 1 ) );
             if( isWeighted )
             {
                 amp *= Lerp( float32v( 1 ), (noise + float32v( 1 )) * float32v( 0.5f ), weightedStrength );
@@ -63,7 +63,7 @@ class FastSIMD::DispatchClass<FractalRidged, SIMD> final : public virtual Fracta
 
         for( int i = 1; i < mOctaves; i++ )
         {
-            seed -= int32v( -1 );
+            seed += int32v( SeedSteps( 1 ) );
             if( isWeighted )
             {
                 amp *= Lerp( float32v( 1 ), float32v( 1 ) - noise, weightedStrength );

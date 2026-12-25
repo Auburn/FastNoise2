@@ -328,13 +328,23 @@ public:
         return simdT;
     }
 
-    // Called once by every public Gen function. The count tells GeneratorCache which values are from the current call: between calls the
-    // sources can change, and a freed source's address can be used again
-    static FS_FORCEINLINE void BeginGen()
+    // Called once by every public Gen function, returns the seed for its Gen calls: all bits of the noise depend on all bits of the seed
+    // (murmur3 fmix32). The hashes of the noises don't mix it that well, there a seed bit only affects the bits above it
+    static int BeginGen( int seed )
     {
         GenCallCount()++;
+
+        uint32_t hash = (uint32_t)seed;
+        hash ^= hash >> 16;
+        hash *= 0x85EBCA6Bu;
+        hash ^= hash >> 13;
+        hash *= 0xC2B2AE35u;
+        hash ^= hash >> 16;
+        return (int)hash;
     }
 
+    // Tells GeneratorCache which values are from the current public Gen call: between calls the sources can change, and a freed source's
+    // address can be used again
     static FS_FORCEINLINE std::uint32_t& GenCallCount()
     {
         thread_local static std::uint32_t Count = 0;
@@ -373,20 +383,17 @@ public:
 
     float GenSingle2D( float x, float y, int seed ) const final
     {
-        BeginGen();
-        return FS::Extract0( Gen( int32v( seed ), float32v( x ), float32v( y ) ) );
+        return FS::Extract0( Gen( int32v( BeginGen( seed ) ), float32v( x ), float32v( y ) ) );
     }
 
     float GenSingle3D( float x, float y, float z, int seed ) const final
     {
-        BeginGen();
-        return FS::Extract0( Gen( int32v( seed ), float32v( x ), float32v( y ), float32v( z ) ) );
+        return FS::Extract0( Gen( int32v( BeginGen( seed ) ), float32v( x ), float32v( y ), float32v( z ) ) );
     }
 
     float GenSingle4D( float x, float y, float z, float w, int seed ) const final
     {
-        BeginGen();
-        return FS::Extract0( Gen( int32v( seed ), float32v( x ), float32v( y ), float32v( z ), float32v( w ) ) );
+        return FS::Extract0( Gen( int32v( BeginGen( seed ) ), float32v( x ), float32v( y ), float32v( z ), float32v( w ) ) );
     }
 
     FastNoise::OutputMinMax GenTileable2D( float* noiseOut, int xSize, int ySize, float xStepSize, float yStepSize, int seed ) const final
@@ -404,7 +411,7 @@ public:
         {
             return {};
         }
-        BeginGen();
+        seed = BeginGen( seed );
 
         int32v xSizeV( xSize );
         int32v xMax = xSizeV + int32v( -1 );
@@ -538,7 +545,7 @@ private:
         {
             return {};
         }
-        BeginGen();
+        seed = BeginGen( seed );
         if( IsGridRowsSize( count ) )
         {
             return GenUniformGridRows( noiseOut, count, offset, stepSize, seed );
@@ -764,7 +771,7 @@ private:
         {
             return {};
         }
-        BeginGen();
+        seed = BeginGen( seed );
 
         float32v min( kInfinity );
         float32v max( -kInfinity );
