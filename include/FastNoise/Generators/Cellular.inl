@@ -1,17 +1,235 @@
-#include <cfloat>
-#include <array>
+#include <tuple>
 
 #include "Cellular.h"
-#include "Distance.inl"
+#include "CellularFloor.inl"
+#include "CellularPruned.inl"
 
+namespace FastNoise
+{
+    // The settings that a search kernel is compiled for: one of METRICS, up to COUNT closest points, size jitter only if SIZE_JITTER
+    template<int COUNT, bool SIZE_JITTER, DistanceMetric... METRICS>
+    struct CellVariant
+    {
+        static constexpr int kCount = COUNT;
+        static constexpr bool kSizeJitter = SIZE_JITTER;
+        static constexpr bool kMinkowski = ( IsMinkowski( METRICS ) || ... );
+
+        // Only for exactly these settings. Kernels for several metrics read all three settings from the node
+        static constexpr bool kFixed = sizeof...( METRICS ) == 1;
+        static constexpr DistanceMetric kMetric = std::get<0>( std::make_tuple( METRICS... ) );
+
+        static constexpr bool Is( DistanceMetric metric )
+        {
+            return kFixed && metric == kMetric;
+        }
+
+        static constexpr bool Matches( DistanceMetric metric, int count, bool sizeJitter )
+        {
+            return ( ( metric == METRICS ) || ... ) && count <= COUNT && ( SIZE_JITTER || !sizeJitter );
+        }
+
+        // metric: one of METRICS
+        template<size_t D>
+        FS_FORCEINLINE static float32v Distance( DistanceMetric metric, float32v minkowskiP, const float32v ( &d )[D] )
+        {
+            float32v distance;
+            (void)( ( metric == METRICS && ( distance = CalcMetric<METRICS>( minkowskiP, d ), true ) ) || ... );
+            return distance;
+        }
+    };
+
+    template<typename... V>
+    struct CellVariantList {};
+
+    // A node runs the first variant that matches its settings: common settings have their own, the last two are for all others
+    // Without its own variants Manhattan with 2 to 4 points measured 10-40% slower
+    template<int MAX_COUNT>
+    using CellVariants = CellVariantList<
+        CellVariant<1, false, DistanceMetric::LengthSquared>,
+        CellVariant<2, false, DistanceMetric::LengthSquared>,
+        CellVariant<3, false, DistanceMetric::LengthSquared>,
+        CellVariant<4, false, DistanceMetric::LengthSquared>,
+        CellVariant<1, true, DistanceMetric::LengthSquared>,
+        CellVariant<1, false, DistanceMetric::Manhattan>,
+        CellVariant<2, false, DistanceMetric::Manhattan>,
+        CellVariant<3, false, DistanceMetric::Manhattan>,
+        CellVariant<4, false, DistanceMetric::Manhattan>,
+        CellVariant<1, false, DistanceMetric::Hybrid>,
+        CellVariant<1, false, DistanceMetric::MaxAxis>,
+        CellVariant<1, false, DistanceMetric::MinkowskiSum1_5>,
+        CellVariant<MAX_COUNT, true, DistanceMetric::MinkowskiSum1_5, DistanceMetric::MinkowskiSum, DistanceMetric::Minkowski>,
+        CellVariant<MAX_COUNT, true, DistanceMetric::LengthSquared, DistanceMetric::Manhattan, DistanceMetric::Hybrid, DistanceMetric::MaxAxis>>;
+}
+
+// The final node classes implement:
+// kMaxCount: the most points that the node ever needs
+// Nearest<COUNT, D>: what its search keeps
+// LastIndex(): the index of the furthest point that it needs with its settings
+// Output( in, nearest ): its value
 template<FastSIMD::FeatureSet SIMD, typename PARENT>
 class FastSIMD::DispatchClass<Cellular<PARENT>, SIMD> : public virtual Cellular<PARENT>, public DispatchClass<PARENT, SIMD>
 {
+    using GenResult = typename DispatchClass<Generator, SIMD>::GenResult;
+
+    template<typename... P>
+    using Kernel = GenResult( FS_VECTORCALL* )( const DispatchClass*, int32v, P... );
+
+public:
+    template<typename... P>
+    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, P... pos ) const
+    {
+        return std::get<Kernel<P...>>( mKernels )( this, seed, pos... );
+    }
+
 protected:
-    static constexpr float kJitter2D = 0.437016f;
-    static constexpr float kJitter3D = 0.396144f;
-    static constexpr float kJitter4D = 0.366025f;
-    static constexpr float kJitterIdx23 = 0.190983f;
+    // Called by the constructor of the final class, sets its kernels along with its Gen functions
+    template<typename NODE>
+    void SetGenFns()
+    {
+        DispatchClass<Generator, SIMD>::template SetGenFns<NODE>();
+        SelectKernels<NODE>();
+    }
+
+    // Every setter calls this, through OnSettingChanged() of the final class
+    template<typename NODE>
+    void SelectKernels()
+    {
+        mSizeJitterActive = this->mSizeJitter.simdGeneratorPtr || this->mSizeJitter.constant != 0.0f;
+        mMetric = SelectMetric();
+        mSquareRoot = mMetric == DistanceMetric::LengthSquared && this->mDistanceFunction != DistanceFunction::EuclideanSquared;
+
+        int count = static_cast<const NODE*>( this )->LastIndex() + 1;
+        mFloorCellsAlwaysSuffice2D = IsJitterWithinFloorLimit<2>( count );
+        mFloorCellsAlwaysSuffice3D = IsJitterWithinFloorLimit<3>( count );
+
+        CellVariants<NODE::kMaxCount> variants;
+        SelectKernel<NODE, float32v, float32v>( count, variants );
+        SelectKernel<NODE, float32v, float32v, float32v>( count, variants );
+        SelectKernel<NODE, float32v, float32v, float32v, float32v>( count, variants );
+    }
+
+    // Everything that only depends on settings, set by SelectKernels()
+    DistanceMetric mMetric; // Euclidean and Minkowski also run others than their own, see SelectMetric()
+    bool mSquareRoot; // The distance is the square root of the metric
+    bool mSizeJitterActive;
+    bool mFloorCellsAlwaysSuffice2D, mFloorCellsAlwaysSuffice3D;
+
+private:
+    std::tuple<Kernel<float32v, float32v>, Kernel<float32v, float32v, float32v>, Kernel<float32v, float32v, float32v, float32v>> mKernels;
+
+    template<typename NODE, typename... P, typename... V>
+    void SelectKernel( int count, CellVariantList<V...> )
+    {
+        ( SelectIfMatching<V, NODE, P...>( count ) || ... );
+    }
+
+    template<typename V, typename NODE, typename... P>
+    bool SelectIfMatching( int count )
+    {
+        if constexpr( V::kCount <= NODE::kMaxCount )
+        {
+            if( V::Matches( mMetric, count, mSizeJitterActive ) )
+            {
+                std::get<Kernel<P...>>( mKernels ) = &SearchKernel<V, NODE, P...>;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template<int D>
+    bool IsJitterWithinFloorLimit( int count ) const
+    {
+        // Not without jitter, see ShouldSearchFloorFirst()
+        if( count > 1 || mSizeJitterActive || this->mGridJitter.simdGeneratorPtr || this->mGridJitter.constant == 0.0f )
+        {
+            return false;
+        }
+        constexpr float kSlack = 1 - 1.f / 1024; // For approximate InvSqrt
+        return std::abs( this->mGridJitter.constant * kCellJitter<D> ) <= FloorCellsJitterLimit( mMetric, D ) * kSlack;
+    }
+
+    DistanceMetric SelectMetric() const
+    {
+        switch( this->mDistanceFunction )
+        {
+        default:
+        case DistanceFunction::Euclidean:
+        case DistanceFunction::EuclideanSquared:
+            return DistanceMetric::LengthSquared;
+        case DistanceFunction::Manhattan:
+            return DistanceMetric::Manhattan;
+        case DistanceFunction::Hybrid:
+            return DistanceMetric::Hybrid;
+        case DistanceFunction::MaxAxis:
+            return DistanceMetric::MaxAxis;
+        case DistanceFunction::Minkowski:
+            if( mSizeJitterActive ) // Multiplies the distance, not the sum
+            {
+                return DistanceMetric::Minkowski;
+            }
+            if( !this->mMinkowskiP.simdGeneratorPtr )
+            {
+                float p = this->mMinkowskiP.constant;
+                if( p == 1.0f ) return DistanceMetric::Manhattan;
+                if( p == 2.0f ) return DistanceMetric::LengthSquared;
+                if( p == 1.5f ) return DistanceMetric::MinkowskiSum1_5;
+            }
+            return DistanceMetric::MinkowskiSum;
+        }
+    }
+
+    // Reads members from the final node class, there they are at static offsets
+    template<typename V, typename NODE, typename... P>
+    static GenResult FS_VECTORCALL SearchKernel( const DispatchClass* node, int32v seed, P... pos )
+    {
+        constexpr int D = sizeof...( P );
+        const NODE* self = static_cast<const NODE*>( node );
+
+        CellQuery<V, D> in;
+        in.metric = self->mMetric;
+        in.sizeJitterActive = self->mSizeJitterActive;
+        in.last = self->LastIndex();
+        in.floorCellsAlwaysSuffice = ( D == 2 && self->mFloorCellsAlwaysSuffice2D ) || ( D == 3 && self->mFloorCellsAlwaysSuffice3D );
+        in.sourceSeed = seed;
+        in.seed = seed + int32v( self->mSeedOffset );
+        in.jitter = float32v( kCellJitter<D> ) * self->GetSourceValue( self->mGridJitter, seed, pos... );
+        in.minSizeFactor = float32v( 1 );
+        if( in.HasSizeJitter() )
+        {
+            float32v sizeJitter = self->GetSourceValue( self->mSizeJitter, seed, pos... );
+            in.sizeJitter = sizeJitter * float32v( 1.f / kCellSizeJitterMax<D> );
+            in.minSizeFactor = FS::Min( sizeJitter + float32v( 1 ), float32v( 1 ) );
+        }
+        in.minkowskiP = float32v( 0 );
+        if constexpr( V::kMinkowski )
+        {
+            in.minkowskiP = self->GetSourceValue( self->mMinkowskiP, seed, pos... );
+            if( in.Metric() == DistanceMetric::MinkowskiSum && !IsMinkowskiPAccurate( in.minkowskiP ) )
+            {
+                in.metric = DistanceMetric::Minkowski;
+            }
+        }
+
+        self->ScalePositions( self, pos... );
+        const float32v scaledPos[] = { pos... };
+        in.pos = scaledPos;
+
+        typename NODE::template Nearest<V::kCount, D> nearest;
+        bool floorCellsDone = false, done = false;
+        if constexpr( kFloorFirst<V, D> )
+        {
+            floorCellsDone = ShouldSearchFloorFirst( in );
+            done = floorCellsDone && SearchFloorCells( in, nearest );
+        }
+        if( !done )
+        {
+            // Only MinkowskiSum1_5 has its own variant and doesn't use Pow
+            if constexpr( D == 2 && ( V::kFixed || !V::kMinkowski ) ) PlainSearch2D( in, nearest, floorCellsDone );
+            else PrunedSearch( in, nearest, floorCellsDone );
+        }
+        return DispatchClass<Generator, SIMD>::ToGenResult( self->Output( in, nearest ) );
+    }
 };
 
 template<FastSIMD::FeatureSet SIMD>
@@ -19,280 +237,23 @@ class FastSIMD::DispatchClass<CellularValue, SIMD> final : public virtual Cellul
 {
     FASTNOISE_IMPL_GEN_T;
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y ) const
+    void OnSettingChanged() final { this->template SelectKernels<DispatchClass>(); }
+
+public:
+    static constexpr int kMaxCount = kMaxDistanceCount;
+
+    template<int COUNT, int D>
+    using Nearest = NearestHashes<COUNT, D>;
+
+    FS_FORCEINLINE int LastIndex() const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter2D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
-        {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y ) * float32v( -1.f / 0x3ff );
-        }
-
-        std::array<int32v, kMaxDistanceCount> valueHash;
-        std::array<float32v, kMaxDistanceCount> distance;
-        
-        distance.fill( float32v( kInfinity ) );
-
-        this->ScalePositions( this, x, y );
-
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-
-        float32v xcf = FS::Convert<float>( xc ) - x;
-        float32v ycfBase = FS::Convert<float>( ycBase ) - y;
-
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                int32v hash = HashPrimesHB( seed, xc, yc );
-                float32v xd = FS::Convert<float>( hash & int32v( 0x7ff ) ) - float32v( 0x7ff / 2.0f );
-                float32v yd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 21 ) ) - float32v( 0x7ff / 2.0f );
-
-                float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, yd * yd ) );
-                xd = FS::FMulAdd( xd, invMag, xcf );
-                yd = FS::FMulAdd( yd, invMag, ycf );
-
-                int32v newCellValueHash = hash;
-                float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd );
-                if( sizeJitterActive )
-                {
-                    float32v distanceJitter = FS::Convert<float>( ( hash >> 11 ) & int32v( 0x3ff ) );
-                    newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                }
-
-                for( int i = 0; ; i++ )
-                {
-                    mask32v closer = newDistance < distance[i];
-
-                    float32v localDistance = distance[i];
-                    int32v localCellValueHash = valueHash[i];
-
-                    distance[i] = FS::Select( closer, newDistance, distance[i] );
-                    valueHash[i] = FS::Select( closer, newCellValueHash, valueHash[i] );
-
-                    if( i >= mValueIndex )
-                    {
-                        break;
-                    }
-
-                    newDistance = FS::Select( closer, localDistance, newDistance );
-                    newCellValueHash = FS::Select( closer, localCellValueHash, newCellValueHash );
-                }
-
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return this->ScaleOutput( this, FS::Convert<float>( valueHash[mValueIndex] ), -kValueBounds, kValueBounds );
+        return mValueIndex;
     }
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y, float32v z ) const
+    template<typename V, int D>
+    FS_FORCEINLINE float32v Output( const CellQuery<V, D>& in, const Nearest<V::kCount, D>& nearest ) const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter3D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y, z );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y, z );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
-        {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y, z ) * float32v( -1.f / 0xffff );
-        }
-
-        std::array<int32v, kMaxDistanceCount> valueHash;
-        std::array<float32v, kMaxDistanceCount> distance;
-        
-        distance.fill( float32v( kInfinity ) );
-
-        this->ScalePositions( this, x, y, z );
-        
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-        int32v zcBase = FS::Convert<int32_t>( z ) + int32v( -1 );
-        
-        float32v xcf = FS::Convert<float>( xc ) - x;
-        float32v ycfBase = FS::Convert<float>( ycBase ) - y;
-        float32v zcfBase = FS::Convert<float>( zcBase ) - z;
-    
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-        zcBase *= int32v( Primes::Z );
-    
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                float32v zcf = zcfBase;
-                int32v zc = zcBase;
-                for( int zi = 0; zi < 3; zi++ )
-                {
-                    int32v hash = HashPrimesHB( seed, xc, yc, zc );
-                    float32v xd = FS::Convert<float>( hash & int32v( 0x3ff ) ) - float32v( 0x3ff / 2.0f );
-                    float32v yd = FS::Convert<float>( ( hash >> 11 ) & int32v( 0x3ff ) ) - float32v( 0x3ff / 2.0f );
-                    float32v zd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 22 ) ) - float32v( 0x3ff / 2.0f );
-                
-                    float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, FS::FMulAdd( yd, yd, zd * zd ) ) );
-                    xd = FS::FMulAdd( xd, invMag, xcf );
-                    yd = FS::FMulAdd( yd, invMag, ycf );
-                    zd = FS::FMulAdd( zd, invMag, zcf );
-
-                    int32v newCellValueHash = hash;
-                    float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd, zd );
-                    if( sizeJitterActive )
-                    {
-                        float32v distanceJitter = FS::Convert<float>( hash & int32v( 0xffff ) );
-                        newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                    }
-                
-                    for( int i = 0; ; i++ )
-                    {
-                        mask32v closer = newDistance < distance[i];
-
-                        float32v localDistance = distance[i];
-                        int32v localCellValueHash = valueHash[i];
-
-                        distance[i] = FS::Select( closer, newDistance, distance[i] );
-                        valueHash[i] = FS::Select( closer, newCellValueHash, valueHash[i] );
-
-                        if( i >= mValueIndex )
-                        {
-                            break;
-                        }
-
-                        newDistance = FS::Select( closer, localDistance, newDistance );
-                        newCellValueHash = FS::Select( closer, localCellValueHash, newCellValueHash );
-                    }
-            
-                    zcf += float32v( 1 );
-                    zc += int32v( Primes::Z );
-                }
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return this->ScaleOutput( this, FS::Convert<float>( valueHash[mValueIndex] ), -kValueBounds, kValueBounds );
-    }
-
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y, float32v z , float32v w ) const
-    {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter4D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y, z, w );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y, z, w );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
-        {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y, z, w ) * float32v( -1.f / 0xfffff );
-        }
-
-        std::array<int32v, kMaxDistanceCount> valueHash;
-        std::array<float32v, kMaxDistanceCount> distance;
-        
-        distance.fill( float32v( kInfinity ) );
-
-        this->ScalePositions( this, x, y, z, w );
-        
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-        int32v zcBase = FS::Convert<int32_t>( z ) + int32v( -1 );
-        int32v wcBase = FS::Convert<int32_t>( w ) + int32v( -1 );
-        
-        float32v xcf = FS::Convert<float>( xc ) - x;
-        float32v ycfBase = FS::Convert<float>( ycBase ) - y;
-        float32v zcfBase = FS::Convert<float>( zcBase ) - z;
-        float32v wcfBase = FS::Convert<float>( wcBase ) - w;
-    
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-        zcBase *= int32v( Primes::Z );
-        wcBase *= int32v( Primes::W );
-    
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                float32v zcf = zcfBase;
-                int32v zc = zcBase;
-                for( int zi = 0; zi < 3; zi++ )
-                {
-                    float32v wcf = wcfBase;
-                    int32v wc = wcBase;
-                    for( int wi = 0; wi < 3; wi++ )
-                    {
-                        int32v hash = HashPrimesHB( seed, xc, yc, zc, wc );
-                        float32v xd = FS::Convert<float>( hash & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v yd = FS::Convert<float>( (hash >> 8) & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v zd = FS::Convert<float>( (hash >> 16) & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v wd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 24 ) ) - float32v( 0xff / 2.0f );
-
-                        float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, FS::FMulAdd( yd, yd, FS::FMulAdd( zd, zd, wd * wd ) ) ) );
-                        xd = FS::FMulAdd( xd, invMag, xcf );
-                        yd = FS::FMulAdd( yd, invMag, ycf );
-                        zd = FS::FMulAdd( zd, invMag, zcf );
-                        wd = FS::FMulAdd( wd, invMag, wcf );
-
-                        int32v newCellValueHash = hash;
-                        float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd, zd, wd );
-                        if( sizeJitterActive )
-                        {
-                            float32v distanceJitter = FS::Convert<float>( hash & int32v( 0xfffff ) );
-                            newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                        }
-
-                        for( int i = 0; ; i++ )
-                        {
-                            mask32v closer = newDistance < distance[i];
-
-                            float32v localDistance = distance[i];
-                            int32v localCellValueHash = valueHash[i];
-
-                            distance[i] = FS::Select( closer, newDistance, distance[i] );
-                            valueHash[i] = FS::Select( closer, newCellValueHash, valueHash[i] );
-
-                            if( i >= mValueIndex )
-                            {
-                                break;
-                            }
-
-                            newDistance = FS::Select( closer, localDistance, newDistance );
-                            newCellValueHash = FS::Select( closer, localCellValueHash, newCellValueHash );
-                        }
-
-                        wcf += float32v( 1 );
-                        wc += int32v( Primes::W );
-                    }
-                    zcf += float32v( 1 );
-                    zc += int32v( Primes::Z );
-                }
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return this->ScaleOutput( this, FS::Convert<float>( valueHash[mValueIndex] ), -kValueBounds, kValueBounds );
+        return this->ScaleOutput( this, CellValue( ValueAt( nearest.hash, in.Last() ) ), -kValueBounds, kValueBounds );
     }
 };
 
@@ -301,281 +262,57 @@ class FastSIMD::DispatchClass<CellularDistance, SIMD> final : public virtual Cel
 {
     FASTNOISE_IMPL_GEN_T;
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y ) const
+    void OnSettingChanged() final { this->template SelectKernels<DispatchClass>(); }
+
+public:
+    static constexpr int kMaxCount = kMaxDistanceCount;
+
+    template<int COUNT, int D>
+    using Nearest = NearestDistances<COUNT, D>;
+
+    // The largest distance index the output depends on
+    FS_FORCEINLINE int LastIndex() const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter2D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
-        {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y ) * float32v( -1.f / 0x3ff );
-        }
-
-        std::array<float32v, kMaxDistanceCount> distance;
-        distance.fill( float32v( kInfinity ) );
-
-        this->ScalePositions( this, x, y );
-
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-
-        float32v xcf = FS::Convert<float>( xc );
-        float32v ycfBase = FS::Convert<float>( ycBase );
-
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v xcfOffset = xcf - x;
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for ( int yi = 0; yi < 3; yi++ )
-            {
-                int32v hash = HashPrimesHB( seed, xc, yc );
-                float32v xd = FS::Convert<float>( hash & int32v( 0x7ff ) ) - float32v( 0x7ff / 2.0f );
-                float32v yd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 21 ) ) - float32v( 0x7ff / 2.0f );
-
-                float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, yd * yd ) );
-                xd = FS::FMulAdd( xd, invMag, xcfOffset );
-                yd = FS::FMulAdd( yd, invMag, ycf - y );
-
-                float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd );
-                if( sizeJitterActive )
-                {
-                    float32v distanceJitter = FS::Convert<float>( ( hash >> 11 ) & int32v( 0x3ff ) );
-                    newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                }
-
-                for( int i = kMaxDistanceCount - 1; i > 0; i-- )
-                {
-                    distance[i] = FS::Max( FS::Min( distance[i], newDistance ), distance[i - 1] );
-                }
-
-                distance[0] = FS::Min( distance[0], newDistance );
-
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return GetReturn( distance, 1 + this->kJitter2D );
+        return std::max( mDistanceIndex0, mReturnType == ReturnType::Index0 ? 0 : mDistanceIndex1 );
     }
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y, float32v z ) const
+    // The distance of the metric's value
+    template<typename V, int D>
+    FS_FORCEINLINE float32v DistanceAt( const CellQuery<V, D>& in, const Nearest<V::kCount, D>& nearest, int index ) const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter3D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y, z );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y, z );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
+        float32v distance = ValueAt( nearest.distance, index );
+        if constexpr( V::kMinkowski )
         {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y, z ) * float32v( -1.f / 0xffff );
+            return in.Metric() == DistanceMetric::Minkowski ? distance : MinkowskiRoot( distance, in.minkowskiP );
         }
-
-        std::array<float32v, kMaxDistanceCount> distance;
-        distance.fill( float32v( kInfinity ) );
-
-        this->ScalePositions( this, x, y, z );
-
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-        int32v zcBase = FS::Convert<int32_t>( z ) + int32v( -1 );
-
-        float32v xcf = FS::Convert<float>( xc );
-        float32v ycfBase = FS::Convert<float>( ycBase );
-        float32v zcfBase = FS::Convert<float>( zcBase );
-
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-        zcBase *= int32v( Primes::Z );
-
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v xcfOffset = xcf - x;
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                float32v ycfOffset = ycf - y;
-                float32v zcf = zcfBase;
-                int32v zc = zcBase;
-                for( int zi = 0; zi < 3; zi++ )
-                {
-                    int32v hash = HashPrimesHB( seed, xc, yc, zc );
-                    float32v xd = FS::Convert<float>( hash & int32v( 0x3ff ) ) - float32v( 0x3ff / 2.0f );
-                    float32v yd = FS::Convert<float>( (hash >> 11) & int32v( 0x3ff ) ) - float32v( 0x3ff / 2.0f );
-                    float32v zd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 22 ) ) - float32v( 0x3ff / 2.0f );
-
-                    float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, FS::FMulAdd( yd, yd, zd * zd ) ) );
-                    xd = FS::FMulAdd( xd, invMag, xcfOffset );
-                    yd = FS::FMulAdd( yd, invMag, ycfOffset );
-                    zd = FS::FMulAdd( zd, invMag, zcf - z );
-
-                    float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd, zd );
-                    if( sizeJitterActive )
-                    {
-                        float32v distanceJitter = FS::Convert<float>( hash & int32v( 0xffff ) );
-                        newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                    }
-
-                    for( int i = kMaxDistanceCount - 1; i > 0; i-- )
-                    {
-                        distance[i] = FS::Max( FS::Min( distance[i], newDistance ), distance[i - 1] );
-                    }
-
-                    distance[0] = FS::Min( distance[0], newDistance );
-
-                    zcf += float32v( 1 );
-                    zc += int32v( Primes::Z );
-                }
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return GetReturn( distance, 1 + this->kJitter3D );
+        return in.Metric() == DistanceMetric::LengthSquared && this->mSquareRoot ? FastLengthSqrt( distance ) : distance;
     }
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y, float32v z, float32v w ) const
+    template<typename V, int D>
+    FS_FORCEINLINE float32v Output( const CellQuery<V, D>& in, const Nearest<V::kCount, D>& nearest ) const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter4D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y, z, w );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y, z, w );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
+        constexpr float kMaxDist = ( 1 + kCellJitter<D> ) * ( 1 + kCellJitter<D> );
+
+        float32v distance0 = DistanceAt( in, nearest, mDistanceIndex0 );
+        if( mReturnType == ReturnType::Index0 )
         {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y, z, w ) * float32v( -1.f / 0xfffff );
+            return this->ScaleOutput( this, distance0, 0, kMaxDist );
         }
 
-        std::array<float32v, kMaxDistanceCount> distance;
-        distance.fill( float32v( kInfinity ) );
-
-        this->ScalePositions( this, x, y, z, w );
-
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-        int32v zcBase = FS::Convert<int32_t>( z ) + int32v( -1 );
-        int32v wcBase = FS::Convert<int32_t>( w ) + int32v( -1 );
-
-        float32v xcf = FS::Convert<float>( xc );
-        float32v ycfBase = FS::Convert<float>( ycBase );
-        float32v zcfBase = FS::Convert<float>( zcBase );
-        float32v wcfBase = FS::Convert<float>( wcBase );
-
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-        zcBase *= int32v( Primes::Z );
-        wcBase *= int32v( Primes::W );
-
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v xcfOffset = xcf - x;
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                float32v ycfOffset = ycf - y;
-                float32v zcf = zcfBase;
-                int32v zc = zcBase;
-                for( int zi = 0; zi < 3; zi++ )
-                {
-                    float32v zcfOffset = zcf - z;
-                    float32v wcf = wcfBase;
-                    int32v wc = wcBase;
-                    for( int wi = 0; wi < 3; wi++ )
-                    {
-                        int32v hash = HashPrimesHB( seed, xc, yc, zc, wc );
-                        float32v xd = FS::Convert<float>( hash & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v yd = FS::Convert<float>( (hash >> 8) & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v zd = FS::Convert<float>( (hash >> 16) & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v wd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 24 ) ) - float32v( 0xff / 2.0f );
-
-                        float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, FS::FMulAdd( yd, yd, FS::FMulAdd( zd, zd, wd * wd ) ) ) );
-                        xd = FS::FMulAdd( xd, invMag, xcfOffset );
-                        yd = FS::FMulAdd( yd, invMag, ycfOffset );
-                        zd = FS::FMulAdd( zd, invMag, zcfOffset );
-                        wd = FS::FMulAdd( wd, invMag, wcf - w );
-
-                        float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd, zd, wd );
-                        if( sizeJitterActive )
-                        {
-                            float32v distanceJitter = FS::Convert<float>( hash & int32v( 0xfffff ) );
-                            newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                        }
-
-                        for( int i = kMaxDistanceCount - 1; i > 0; i-- )
-                        {
-                            distance[i] = FS::Max( FS::Min( distance[i], newDistance ), distance[i - 1] );
-                        }
-
-                        distance[0] = FS::Min( distance[0], newDistance );
-
-                        wcf += float32v( 1 );
-                        wc += int32v( Primes::W );
-                    }
-                    zcf += float32v( 1 );
-                    zc += int32v( Primes::Z );
-                }
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return GetReturn( distance, 1 + this->kJitter4D );
-    }
-
-    FS_FORCEINLINE float32v GetReturn( std::array<float32v, kMaxDistanceCount>& distance, float maxDist ) const
-    {
-        if( mDistanceFunction == FastNoise::DistanceFunction::Euclidean )
-        {
-            distance[mDistanceIndex0] = FastLengthSqrt( distance[mDistanceIndex0] );
-
-            // Avoid double sqrt when both indices are the same
-            if( mDistanceIndex1 != mDistanceIndex0 )
-            {
-                distance[mDistanceIndex1] = FastLengthSqrt( distance[mDistanceIndex1] );
-            }
-        }
-
-        maxDist *= maxDist;
-
+        // Index1 is only tracked when the return type uses it
+        float32v distance1 = DistanceAt( in, nearest, mDistanceIndex1 );
         switch( mReturnType )
         {
         default:
-        case ReturnType::Index0:
-        {
-            return this->ScaleOutput( this, distance[mDistanceIndex0], 0, maxDist );
-        }
+            return this->ScaleOutput( this, distance0, 0, kMaxDist );
         case ReturnType::Index0Add1:
-        {
-            return this->ScaleOutput( this, distance[mDistanceIndex0] + distance[mDistanceIndex1], 0, maxDist * 2 );
-        }
+            return this->ScaleOutput( this, distance0 + distance1, 0, kMaxDist * 2 );
         case ReturnType::Index0Sub1:
-        {
-            return this->ScaleOutput( this, FS::Abs( distance[mDistanceIndex0] - distance[mDistanceIndex1] ), 0, maxDist );
-        }
+            return this->ScaleOutput( this, FS::Abs( distance0 - distance1 ), 0, kMaxDist );
         case ReturnType::Index0Mul1:
-        {
-            return this->ScaleOutput( this, distance[mDistanceIndex0] * distance[mDistanceIndex1], 0, maxDist * maxDist );
-        }
+            return this->ScaleOutput( this, distance0 * distance1, 0, kMaxDist * kMaxDist );
         case ReturnType::Index0Div1:
-        {
-            return this->ScaleOutput( this, distance[mDistanceIndex0] * FS::Reciprocal( distance[mDistanceIndex1] ), 0, maxDist );
-        }
+            return this->ScaleOutput( this, distance0 * FS::Reciprocal( distance1 ), 0, kMaxDist );
         }
     }
 };
@@ -585,243 +322,29 @@ class FastSIMD::DispatchClass<CellularLookup, SIMD> final : public virtual Cellu
 {
     FASTNOISE_IMPL_GEN_T;
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y ) const
+    void OnSettingChanged() final { this->template SelectKernels<DispatchClass>(); }
+
+public:
+    static constexpr int kMaxCount = 1;
+
+    template<int COUNT, int D>
+    using Nearest = NearestPoint<COUNT, D>;
+
+    FS_FORCEINLINE int LastIndex() const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter2D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
-        {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y ) * float32v( -1.f / 0x3ff );
-        }
-
-        float32v distance( FLT_MAX );
-        float32v cellX, cellY;
-
-        this->ScalePositions( this, x, y );
-
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-
-        float32v xcf = FS::Convert<float>( xc );
-        float32v ycfBase = FS::Convert<float>( ycBase );
-
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                int32v hash = HashPrimesHB( seed, xc, yc );
-                float32v xd = FS::Convert<float>( hash & int32v( 0x7ff ) ) - float32v( 0x7ff / 2.0f );
-                float32v yd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 21 ) ) - float32v( 0x7ff / 2.0f );
-
-                float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, yd * yd ) );
-                float32v localCellX = FS::FMulAdd( xd, invMag, xcf );
-                float32v localCellY = FS::FMulAdd( yd, invMag, ycf );
-                xd = localCellX - x;
-                yd = localCellY - y;
-
-                float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd );
-                if( sizeJitterActive )
-                {
-                    float32v distanceJitter = FS::Convert<float>( ( hash >> 11 ) & int32v( 0x3ff ) );
-                    newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                }
-
-                mask32v closer = newDistance < distance;
-                distance = FS::Min( newDistance, distance );
-
-                cellX = FS::Select( closer, localCellX, cellX );
-                cellY = FS::Select( closer, localCellY, cellY );
-
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return this->GetSourceValue( mLookup, sourceSeed - int32v( -1 ), cellX * float32v( mScale ), cellY * float32v( mScale ) );
+        return 0;
     }
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y, float32v z ) const
+    template<typename V, int D>
+    FS_FORCEINLINE float32v Output( const CellQuery<V, D>& in, const Nearest<V::kCount, D>& nearest ) const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter3D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y, z );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y, z );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
-        {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y, z ) * float32v( -1.f / 0xffff );
-        }
-
-        float32v distance( FLT_MAX );
-        float32v cellX, cellY, cellZ;
-
-        this->ScalePositions( this, x, y, z );
-
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-        int32v zcBase = FS::Convert<int32_t>( z ) + int32v( -1 );
-
-        float32v xcf = FS::Convert<float>( xc );
-        float32v ycfBase = FS::Convert<float>( ycBase );
-        float32v zcfBase = FS::Convert<float>( zcBase );
-
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-        zcBase *= int32v( Primes::Z );
-
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                float32v zcf = zcfBase;
-                int32v zc = zcBase;
-                for( int zi = 0; zi < 3; zi++ )
-                {
-                    int32v hash = HashPrimesHB( seed, xc, yc, zc );
-                    float32v xd = FS::Convert<float>( hash & int32v( 0x3ff ) ) - float32v( 0x3ff / 2.0f );
-                    float32v yd = FS::Convert<float>( (hash >> 11) & int32v( 0x3ff ) ) - float32v( 0x3ff / 2.0f );
-                    float32v zd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 22 ) ) - float32v( 0x3ff / 2.0f );
-
-                    float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, FS::FMulAdd( yd, yd, zd * zd ) ) );
-                    float32v localCellX = FS::FMulAdd( xd, invMag, xcf );
-                    float32v localCellY = FS::FMulAdd( yd, invMag, ycf );
-                    float32v localCellZ = FS::FMulAdd( zd, invMag, zcf );
-                    xd = localCellX - x;
-                    yd = localCellY - y;
-                    zd = localCellZ - z;
-
-                    float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd, zd );
-                    if( sizeJitterActive )
-                    {
-                        float32v distanceJitter = FS::Convert<float>( hash & int32v( 0xffff ) );
-                        newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                    }
-
-                    mask32v closer = newDistance < distance;
-                    distance = FS::Min( newDistance, distance );
-
-                    cellX = FS::Select( closer, localCellX, cellX );
-                    cellY = FS::Select( closer, localCellY, cellY );
-                    cellZ = FS::Select( closer, localCellZ, cellZ );
-
-                    zcf += float32v( 1 );
-                    zc += int32v( Primes::Z );
-                }
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return this->GetSourceValue( mLookup, sourceSeed - int32v( -1 ), cellX * float32v( mScale ), cellY * float32v( mScale ), cellZ * float32v( mScale ) );
+        return Lookup( in.sourceSeed, nearest.point, std::make_index_sequence<D>{} );
     }
 
-    FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, float32v x, float32v y, float32v z, float32v w ) const
+private:
+    template<size_t N, size_t... I>
+    FS_FORCEINLINE float32v Lookup( int32v seed, const std::array<float32v, N>& point, std::index_sequence<I...> ) const
     {
-        int32v sourceSeed = seed;
-        seed += int32v( this->mSeedOffset );
-        float32v jitter = float32v( this->kJitter4D ) * this->GetSourceValue( mGridJitter, sourceSeed, x, y, z, w );
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, sourceSeed, x, y, z, w );
-        float32v sizeJitter;
-        bool sizeJitterActive = mSizeJitter.simdGeneratorPtr || mSizeJitter.constant != 0.0f;
-        if( sizeJitterActive )
-        {
-            sizeJitter = this->GetSourceValue( mSizeJitter, sourceSeed, x, y, z, w ) * float32v( -1.f / 0xfffff );
-        }
-
-        float32v distance( FLT_MAX );
-        float32v cellX, cellY, cellZ, cellW;
-
-        this->ScalePositions( this, x, y, z, w );
-
-        int32v xc = FS::Convert<int32_t>( x ) + int32v( -1 );
-        int32v ycBase = FS::Convert<int32_t>( y ) + int32v( -1 );
-        int32v zcBase = FS::Convert<int32_t>( z ) + int32v( -1 );
-        int32v wcBase = FS::Convert<int32_t>( w ) + int32v( -1 );
-
-        float32v xcf = FS::Convert<float>( xc );
-        float32v ycfBase = FS::Convert<float>( ycBase );
-        float32v zcfBase = FS::Convert<float>( zcBase );
-        float32v wcfBase = FS::Convert<float>( wcBase );
-
-        xc *= int32v( Primes::X );
-        ycBase *= int32v( Primes::Y );
-        zcBase *= int32v( Primes::Z );
-        wcBase *= int32v( Primes::W );
-
-        for( int xi = 0; xi < 3; xi++ )
-        {
-            float32v ycf = ycfBase;
-            int32v yc = ycBase;
-            for( int yi = 0; yi < 3; yi++ )
-            {
-                float32v zcf = zcfBase;
-                int32v zc = zcBase;
-                for( int zi = 0; zi < 3; zi++ )
-                {
-                    float32v wcf = wcfBase;
-                    int32v wc = wcBase;
-                    for( int wi = 0; wi < 3; wi++ )
-                    {
-                        int32v hash = HashPrimesHB( seed, xc, yc, zc, wc );
-                        float32v xd = FS::Convert<float>( hash & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v yd = FS::Convert<float>( (hash >> 8) & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v zd = FS::Convert<float>( (hash >> 16) & int32v( 0xff ) ) - float32v( 0xff / 2.0f );
-                        float32v wd = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 24 ) ) - float32v( 0xff / 2.0f );
-
-                        float32v invMag = jitter * FS::InvSqrt( FS::FMulAdd( xd, xd, FS::FMulAdd( yd, yd, FS::FMulAdd( zd, zd, wd * wd ) ) ) );
-                        float32v localCellX = FS::FMulAdd( xd, invMag, xcf );
-                        float32v localCellY = FS::FMulAdd( yd, invMag, ycf );
-                        float32v localCellZ = FS::FMulAdd( zd, invMag, zcf );
-                        float32v localCellW = FS::FMulAdd( wd, invMag, wcf );
-                        xd = localCellX - x;
-                        yd = localCellY - y;
-                        zd = localCellZ - z;
-                        wd = localCellW - w;
-
-                        float32v newDistance = CalcDistance<false>( mDistanceFunction, minkowskiP, xd, yd, zd, wd );
-                        if( sizeJitterActive )
-                        {
-                            float32v distanceJitter = FS::Convert<float>( hash & int32v( 0xfffff ) );
-                            newDistance *= FS::FNMulAdd( sizeJitter, distanceJitter, float32v( 1 ) );
-                        }
-
-                        mask32v closer = newDistance < distance;
-                        distance = FS::Min( newDistance, distance );
-
-                        cellX = FS::Select( closer, localCellX, cellX );
-                        cellY = FS::Select( closer, localCellY, cellY );
-                        cellZ = FS::Select( closer, localCellZ, cellZ );
-                        cellW = FS::Select( closer, localCellW, cellW );
-
-                        wcf += float32v( 1 );
-                        wc += int32v( Primes::W );
-                    }
-                    zcf += float32v( 1 );
-                    zc += int32v( Primes::Z );
-                }
-                ycf += float32v( 1 );
-                yc += int32v( Primes::Y );
-            }
-            xcf += float32v( 1 );
-            xc += int32v( Primes::X );
-        }
-
-        return this->GetSourceValue( mLookup, sourceSeed - int32v( -1 ), cellX * float32v( mScale ), cellY * float32v( mScale ), cellZ * float32v( mScale ), cellW * float32v( mScale ) );
+        return this->GetSourceValue( mLookup, seed - int32v( -1 ), ( point[I] * float32v( mScale ) )... );
     }
 };
