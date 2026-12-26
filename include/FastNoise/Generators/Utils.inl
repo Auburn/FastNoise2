@@ -119,18 +119,6 @@ namespace FastNoise
         return t * t * t * FS::FMulAdd( t, FS::FMulAdd( t, F( 6 ), F( -15 ) ), F( 10 ) );
     }
 
-    // x + y + z of scaled positions for the 3D skew. MSVC 19.5x (VS 2026) /fp:fast miscompiles k * ( x * f + y * f + z * f ) on
-    // 2x wide registers: it factors f out of the sum but leaves it on z. Summing y + z first avoids it
-    template<typename F>
-    FS_FORCEINLINE static F SkewSum( F x, F y, F z )
-    {
-#if defined( _MSC_VER ) && !defined( __clang__ ) && _MSC_VER >= 1950
-        return x + ( y + z );
-#else
-        return x + y + z;
-#endif
-    }
-
     FS_FORCEINLINE static float32v FastLengthSqrt( float32v sqrDist )
     {
         if constexpr( FastSIMD::IsRelaxed() )
