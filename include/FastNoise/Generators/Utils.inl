@@ -32,7 +32,68 @@ namespace FastNoise
     static constexpr float kSkew2f = kSkew2;
     static constexpr float kSkew4f = kSkew4;
 
-    // Equivalent to FS::Convert<int32_t>( floored ), on AVX512 the conversion rounds down directly so it doesn't have to wait on the floor
+    // Multiply-adds for the noises and warps, one instruction on AArch64. FS::FMulAdd is a multiply and an add there and clang often
+    // leaves them apart, Perlin 4D is 12% slower that way on an Apple M1 Pro.
+    // Other targets and strict floating point builds, where fusing isn't allowed, use the FS functions
+    namespace Fused
+    {
+#if ( defined( __aarch64__ ) || defined( _M_ARM64 ) ) && FASTSIMD_IS_RELAXED
+        template<typename F>
+        FS_FORCEINLINE static F FMulAdd( const F& a, const F& b, const F& c )
+        {
+            return FS::NativeExec<F>( []( auto x, auto y, auto z ) { return vfmaq_f32( z, x, y ); }, a, b, c );
+        }
+
+        template<typename F>
+        FS_FORCEINLINE static F FNMulAdd( const F& a, const F& b, const F& c )
+        {
+            return FS::NativeExec<F>( []( auto x, auto y, auto z ) { return vfmsq_f32( z, x, y ); }, a, b, c );
+        }
+
+        template<typename F>
+        FS_FORCEINLINE static F FMulSub( const F& a, const F& b, const F& c )
+        {
+            return Fused::FMulAdd( a, b, -c );
+        }
+#else
+        using FS::FMulAdd;
+        using FS::FMulSub;
+        using FS::FNMulAdd;
+#endif
+    }
+
+    // AArch64 only: the 4 bytes in every lane of indices each select a byte of a table with N bytes, or 0 if they are past it
+    template<size_t N, typename I>
+    FS_FORCEINLINE static I LookUpBytes( const void* table, const I& indices )
+    {
+        return FS::NativeExec<I>( []( auto t, auto i )
+        {
+            auto b = vreinterpretq_u8_s32( i );
+            if constexpr( N == 16 ) return vreinterpretq_s32_u8( vqtbl1q_u8( vld1q_u8( t ), b ) );
+            else if constexpr( N == 32 ) return vreinterpretq_s32_u8( vqtbl2q_u8( vld1q_u8_x2( t ), b ) );
+            else return vreinterpretq_s32_u8( vqtbl4q_u8( vld1q_u8_x4( t ), b ) );
+        }, (const std::uint8_t*)table, indices );
+    }
+
+    // table[index % N] for every lane. N is 8 on AVX2, 16 on AVX512 and either on AArch64
+    template<typename F, typename I, size_t N>
+    FS_FORCEINLINE static F LookUp( const float ( &table )[N], const I& index )
+    {
+        if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
+        {
+            return FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), index, FS::Load<N, F::FeatureFlags>( table ) );
+        }
+        else if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX2 )
+        {
+            return FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Load<N, F::FeatureFlags>( table ), index );
+        }
+        else
+        {
+            return FS::Cast<float>( LookUpBytes<N * 4>( table, ( index & I( N - 1 ) ) * I( 0x04040404 ) + I( 0x03020100 ) ) );
+        }
+    }
+
+    // Equivalent to FS::Convert<int32_t>( floored ), on AVX512 and AArch64 the conversion rounds down directly so it doesn't have to wait on the floor
     template<typename F>
     FS_FORCEINLINE static auto FloorToInt( F value, F floored )
     {
@@ -41,6 +102,10 @@ namespace FastNoise
         if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
         {
             return FS::NativeExec<I>( []( auto a ) { return _mm512_cvt_roundps_epi32( a, 0x09 ); }, value ); // _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC
+        }
+        else if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AARCH64 )
+        {
+            return FS::NativeExec<I>( []( auto a ) { return vcvtmq_s32_f32( a ); }, value );
         }
         else
         {
@@ -111,13 +176,13 @@ namespace FastNoise
     template<typename F>
     FS_FORCEINLINE static F InterpHermite( F t )
     {
-        return t * t * FS::FNMulAdd( t, F( 2 ), F( 3 ) );
+        return t * t * Fused::FNMulAdd( t, F( 2 ), F( 3 ) );
     }
 
     template<typename F>
     FS_FORCEINLINE static F InterpQuintic( F t )
     {
-        return t * t * t * FS::FMulAdd( t, FS::FMulAdd( t, F( 6 ), F( -15 ) ), F( 10 ) );
+        return t * t * t * Fused::FMulAdd( t, Fused::FMulAdd( t, F( 6 ), F( -15 ) ), F( 10 ) );
     }
 
     FS_FORCEINLINE static float32v FastLengthSqrt( float32v sqrDist )

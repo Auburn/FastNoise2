@@ -168,7 +168,7 @@ namespace FastNoise
                     term = FS::Max( FS::Abs( centreOffset ) - radius, float32v( 0 ) );
                     if( metric == DistanceMetric::Hybrid )
                     {
-                        term = FS::FMulAdd( term, term, term );
+                        term = Fused::FMulAdd( term, term, term );
                     }
                     term *= scale;
                     if( IsMinkowskiSum( metric ) )

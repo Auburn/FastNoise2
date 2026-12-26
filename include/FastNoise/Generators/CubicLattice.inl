@@ -12,22 +12,23 @@ namespace FastNoise
     // (LatticeBlock) if IsLatticeBlock()
 
     // Dimensions in which a noise uses lattice blocks. The gaps are deliberate, blocks were tried there: they measured slower, on
-    // AVX512 because 32 lanes often span more than one block, or no faster on grids while the check costs time on other input
+    // AVX512 because 32 lanes often span more than one block, or gained less on grids than the check costs on other input
     struct LatticeBlockDims
     {
-        int sse41, avx2, avx512;
+        int sse41, avx2, avx512, aarch64;
     };
 
     static constexpr int k2D = 1 << 2, k3D = 1 << 3, k4D = 1 << 4;
-    static constexpr LatticeBlockDims kPerlinBlocks       = { k3D | k4D, k2D | k3D | k4D, k3D | k4D };
-    static constexpr LatticeBlockDims kValueBlocks        = { 0,         k3D | k4D,       0 };
-    static constexpr LatticeBlockDims kWarpGradientBlocks = { 0,         k3D,             0 };
+    static constexpr LatticeBlockDims kPerlinBlocks       = { k3D | k4D, k2D | k3D | k4D, k3D | k4D, k3D | k4D };
+    static constexpr LatticeBlockDims kValueBlocks        = { 0,         k3D | k4D,       0,         0 };
+    static constexpr LatticeBlockDims kWarpGradientBlocks = { 0,         k3D,             0,         0 };
 
     template<typename I>
     static constexpr bool UseLatticeBlocks( LatticeBlockDims dims, int d )
     {
         constexpr auto SIMD = I::FeatureFlags;
         int use = ( SIMD & FastSIMD::FeatureFlag::AVX512_F ) ? dims.avx512 :
+            ( SIMD & FastSIMD::FeatureFlag::AARCH64 ) ? dims.aarch64 :
             ( SIMD & FastSIMD::FeatureFlag::AVX2 ) ? dims.avx2 :
             ( SIMD & FastSIMD::FeatureFlag::SSE41 ) && !( SIMD & FastSIMD::FeatureFlag::AVX ) ? dims.sse41 : 0;
         return use >> d & 1;
@@ -77,7 +78,7 @@ namespace FastNoise
     {
         F weight = ( ... * weights[AXIS][C >> AXIS & 1] );
         std::array<F, D> value = corners.template Corner<C>();
-        ( ( sum[AXIS] = FS::FMulAdd( weight, value[AXIS], sum[AXIS] ) ), ... );
+        ( ( sum[AXIS] = Fused::FMulAdd( weight, value[AXIS], sum[AXIS] ) ), ... );
 
         if constexpr( C + 1 < 1 << D )
         {

@@ -31,19 +31,21 @@ namespace FastNoise
             valueX = FS::FMulAdd( multiplier, FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), indexOuterVector, FS::Constant<float>( kRoot3f, -kRoot3f, 1, -1, kRoot3f, -kRoot3f, -1, 1, 2, -2, 0, 0, 0, 0, 0, 0 ) ), valueX );
             valueY = FS::FMulAdd( multiplier, FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), indexOuterVector, FS::Constant<float>( 1, -1, kRoot3f, -kRoot3f, -1, 1, kRoot3f, -kRoot3f, 0, 0, 2, -2, 0, 0, 0, 0 ) ), valueY );
         }
-        else if constexpr( SIMD & FastSIMD::FeatureFlag::AVX ) // 8 entry table lookups with vpermps
+        else if constexpr( SIMD & ( FastSIMD::FeatureFlag::AVX2 | FastSIMD::FeatureFlag::AARCH64 ) ) // 8 entry tables
         {
             float32v finalSign = FS::Cast<float>( ( ( indexGradient >> 28 ) ^ indexOuterVector ) << 31 );
             indexGradient >>= 29;
             indexOuterVector = ( indexOuterVector >> 1 ) | ( indexOuterVector >> 29 );
 
-            float32v gX = FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( kRoot3f, 1, kRoot3f, -1, 2, 0, 0, 0 ), indexGradient );
-            float32v gY = FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( 1, kRoot3f, -1, kRoot3f, 0, 2, 0, 0 ), indexGradient );
+            static constexpr float kX[] = { kRoot3f, 1, kRoot3f, -1, 2, 0, 0, 0 };
+            static constexpr float kY[] = { 1, kRoot3f, -1, kRoot3f, 0, 2, 0, 0 };
+            float32v gX = LookUp<float32v>( kX, indexGradient );
+            float32v gY = LookUp<float32v>( kY, indexGradient );
 
-            multiplier *= FS::FMulAdd( fY, gY, fX * gX ) ^ finalSign;
+            multiplier *= Fused::FMulAdd( fY, gY, fX * gX ) ^ finalSign;
 
-            valueX = FS::FMulAdd( multiplier, FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( kRoot3f, 1, kRoot3f, -1, 2, 0, 0, 0 ), indexOuterVector ), valueX );
-            valueY = FS::FMulAdd( multiplier, FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( 1, kRoot3f, -1, kRoot3f, 0, 2, 0, 0 ), indexOuterVector ), valueY );
+            valueX = Fused::FMulAdd( multiplier, LookUp<float32v>( kX, indexOuterVector ), valueX );
+            valueY = Fused::FMulAdd( multiplier, LookUp<float32v>( kY, indexOuterVector ), valueY );
         }
         else
         {
@@ -134,14 +136,15 @@ namespace FastNoise
             { kSkew4f, kSkew4f, kSkew4f + 1, kSkew4f, 0, 0, -1, 1, 1, 0, -1, 0, 0, 1, -1, 0 },
             { kSkew4f, kSkew4f, kSkew4f, kSkew4f + 1, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, -1 }
         };
-        using NativeF = typename float32v::DoubledType;
 
-        if constexpr( SIMD & FastSIMD::FeatureFlag::AVX512_F )
+        if constexpr( SIMD & ( FastSIMD::FeatureFlag::AVX512_F | FastSIMD::FeatureFlag::AARCH64 ) )
         {
-            return FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), FS::BitShiftRightZeroExtend( index, 27 ), FS::Load<NativeF>( kTable[AXIS] ) );
+            return LookUp<float32v>( kTable[AXIS], FS::BitShiftRightZeroExtend( index, 27 ) );
         }
         else if constexpr( SIMD & FastSIMD::FeatureFlag::AVX2 )
         {
+            using NativeF = typename float32v::DoubledType;
+
             int32v permuteIndex = FS::BitShiftRightZeroExtend( index, 27 );
             float32v low = FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Load<NativeF>( kTable[AXIS] ), permuteIndex );
             float32v high = FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Load<NativeF>( kTable[AXIS] + 8 ), permuteIndex );
@@ -176,13 +179,13 @@ namespace FastNoise
         float32v gZ = GradientComponentSimplex4D<2>( indexGradient );
         float32v gW = GradientComponentSimplex4D<3>( indexGradient );
 
-        multiplier *= FS::FMulAdd( gW, fW, FS::FMulAdd( gZ, fZ, FS::FMulAdd( gY, fY, gX * fX ) ) );
+        multiplier *= Fused::FMulAdd( gW, fW, Fused::FMulAdd( gZ, fZ, Fused::FMulAdd( gY, fY, gX * fX ) ) );
         multiplier ^= FS::Cast<float>( ( indexGradient ^ indexOuterVector ) & int32v( 1 << 31 ) ); // Signs of both gradients
 
-        valueX = FS::FMulAdd( multiplier, GradientComponentSimplex4D<0>( indexOuterVector ), valueX );
-        valueY = FS::FMulAdd( multiplier, GradientComponentSimplex4D<1>( indexOuterVector ), valueY );
-        valueZ = FS::FMulAdd( multiplier, GradientComponentSimplex4D<2>( indexOuterVector ), valueZ );
-        valueW = FS::FMulAdd( multiplier, GradientComponentSimplex4D<3>( indexOuterVector ), valueW );
+        valueX = Fused::FMulAdd( multiplier, GradientComponentSimplex4D<0>( indexOuterVector ), valueX );
+        valueY = Fused::FMulAdd( multiplier, GradientComponentSimplex4D<1>( indexOuterVector ), valueY );
+        valueZ = Fused::FMulAdd( multiplier, GradientComponentSimplex4D<2>( indexOuterVector ), valueZ );
+        valueW = Fused::FMulAdd( multiplier, GradientComponentSimplex4D<3>( indexOuterVector ), valueW );
     }
 
     template<FastSIMD::FeatureSet SIMD = FastSIMD::FeatureSetDefault()>
@@ -201,17 +204,19 @@ namespace FastNoise
             multiplier ^= FS::Cast<float>( hash31 << 31 );
             valueY = FS::FMulAdd( multiplier, FS::FMulSub( fY, gX, fX * gY ), valueY );
         }
-        else if constexpr( SIMD & FastSIMD::FeatureFlag::AVX2 ) // 8 entry table lookups with vpermps
+        else if constexpr( SIMD & ( FastSIMD::FeatureFlag::AVX2 | FastSIMD::FeatureFlag::AARCH64 ) ) // 8 entry tables
         {
             float32v signX = FS::Cast<float>( ( index >> 28 ) << 31 );
             index = FS::BitShiftRightZeroExtend( index, 29 );
 
-            float32v gX = FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( kSkew2f, kSkew2f, kSkew2f + 1, kSkew2f + 1, 1, 1, 0, 0 ), index ) ^ signX;
-            float32v gY = FS::NativeExec<float32v>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( kSkew2f + 1, -kSkew2f - 1, kSkew2f, -kSkew2f, 1, -1, 0, 0 ), index );
+            static constexpr float kX[] = { kSkew2f, kSkew2f, kSkew2f + 1, kSkew2f + 1, 1, 1, 0, 0 };
+            static constexpr float kY[] = { kSkew2f + 1, -kSkew2f - 1, kSkew2f, -kSkew2f, 1, -1, 0, 0 };
+            float32v gX = LookUp<float32v>( kX, index ) ^ signX;
+            float32v gY = LookUp<float32v>( kY, index );
 
-            valueX = FS::FMulAdd( multiplier, FS::FMulAdd( fY, gY, fX * gX ), valueX );
+            valueX = Fused::FMulAdd( multiplier, Fused::FMulAdd( fY, gY, fX * gX ), valueX );
             multiplier ^= FS::Cast<float>( hash31 << 31 );
-            valueY = FS::FMulAdd( multiplier, FS::FMulSub( fY, gX, fX * gY ), valueY );
+            valueY = Fused::FMulAdd( multiplier, Fused::FMulSub( fY, gX, fX * gY ), valueY );
         }
         else
         {
@@ -223,9 +228,9 @@ namespace FastNoise
             float32v gX = FS::MaskedIncrement( ofThree != int32v( 0 ), masked ) ^ signX;
             float32v gY = FS::MaskedIncrement( ofThree != int32v( 1 ), masked ) ^ signY;
 
-            valueX = FS::FMulAdd( multiplier, FS::FMulAdd( fY, gY, fX * gX ), valueX );
+            valueX = Fused::FMulAdd( multiplier, Fused::FMulAdd( fY, gY, fX * gX ), valueX );
             multiplier ^= FS::Cast<float>( hash31 << 31 );
-            valueY = FS::FMulAdd( multiplier, FS::FMulSub( fY, gX, fX * gY ), valueY );
+            valueY = Fused::FMulAdd( multiplier, Fused::FMulSub( fY, gX, fX * gY ), valueY );
         }
     }
 
@@ -294,18 +299,18 @@ namespace FastNoise
             F fC = FS::SelectHighBit( notYZ, fX, FS::SelectHighBit( notXY, fZ, fY ) );
             F productC = fC * F( kComponentC );
 
-            F valueA = FS::FMulAdd( F( kComponentA ) ^ sign0, fA, FS::FMulAdd( F( kComponentB ) ^ sign1, fB, productC ) );
-            F valueB = FS::FMulAdd( F( kComponentB ) ^ sign0, fA, FS::FMulAdd( F( kComponentA ) ^ sign1, fB, productC ) );
-            valueC = FS::FMulAdd( F( kComponentsDE ) ^ sign0, fA, FS::FMulAdd( F( kComponentsDE ) ^ sign1, fB, fC * F( kComponentF ) ) );
+            F valueA = Fused::FMulAdd( F( kComponentA ) ^ sign0, fA, Fused::FMulAdd( F( kComponentB ) ^ sign1, fB, productC ) );
+            F valueB = Fused::FMulAdd( F( kComponentB ) ^ sign0, fA, Fused::FMulAdd( F( kComponentA ) ^ sign1, fB, productC ) );
+            valueC = Fused::FMulAdd( F( kComponentsDE ) ^ sign0, fA, Fused::FMulAdd( F( kComponentsDE ) ^ sign1, fB, fC * F( kComponentF ) ) );
 
             valueAB = FS::SelectHighBit( indexPermutation2HighBit, valueB, valueA );
             valueBA = FS::SelectHighBit( indexPermutation2HighBit, valueA, valueB );
         }
 
         multiplier ^= finalSign;
-        valueX = FS::FMulAdd( multiplier, FS::Select( indexPermutation3 == I( 0 ), valueC, valueAB ), valueX );
-        valueY = FS::FMulAdd( multiplier, FS::Select( indexPermutation3 == I( 1 ), valueC, FS::Select( indexPermutation3 == I( 2 ), valueBA, valueAB ) ), valueY );
-        valueZ = FS::FMulAdd( multiplier, FS::Select( indexPermutation3 == I( 2 ), valueC, valueBA ), valueZ );
+        valueX = Fused::FMulAdd( multiplier, FS::Select( indexPermutation3 == I( 0 ), valueC, valueAB ), valueX );
+        valueY = Fused::FMulAdd( multiplier, FS::Select( indexPermutation3 == I( 1 ), valueC, FS::Select( indexPermutation3 == I( 2 ), valueBA, valueAB ) ), valueY );
+        valueZ = Fused::FMulAdd( multiplier, FS::Select( indexPermutation3 == I( 2 ), valueC, valueBA ), valueZ );
     }
 
     template<FastSIMD::FeatureSet SIMD, typename I, typename F>
@@ -455,9 +460,10 @@ namespace FastNoise
             // role order the gradients only depend on that case, A and B add the diagonal delta on the first/second unindexed axis.
             // The role axes are a 16 entry table ( [16,20) use the same axes as [0,4) ), two bits per role from the top bit down
             I roleAxes;
-            if constexpr( ( SIMD & FastSIMD::FeatureFlag::SSE41 ) && !( SIMD & FastSIMD::FeatureFlag::AVX512_F ) )
+            if constexpr( ( SIMD & ( FastSIMD::FeatureFlag::SSE41 | FastSIMD::FeatureFlag::AARCH64 ) ) && !( SIMD & FastSIMD::FeatureFlag::AVX512_F ) )
             {
                 // Byte shuffle the table into the top byte, the other bytes of the shuffle index have the high bit set and become 0
+                static constexpr std::int32_t kRoleAxes[4] = { (int)0xC6874B1B, (int)0xC6876C2D, (int)0xC99C4B1E, (int)0xD88D4E1B };
                 I shuffleIndex = ( FS::BitShiftRightZeroExtend( indexBasis, 3 ) & I( 0x0F000000 ) ) | I( 0x00808080 );
 
                 if constexpr( SIMD & FastSIMD::FeatureFlag::AVX2 )
@@ -465,9 +471,13 @@ namespace FastNoise
                     roleAxes = FS::NativeExec<I>( FS_BIND_INTRINSIC( _mm256_shuffle_epi8 ),
                         FS::Constant<std::int32_t>( 0xC6874B1B, 0xC6876C2D, 0xC99C4B1E, 0xD88D4E1B, 0xC6874B1B, 0xC6876C2D, 0xC99C4B1E, 0xD88D4E1B ), shuffleIndex );
                 }
+                else if constexpr( SIMD & FastSIMD::FeatureFlag::SSE41 )
+                {
+                    roleAxes = FS::NativeExec<I>( FS_BIND_INTRINSIC( _mm_shuffle_epi8 ), FS::Load<I>( kRoleAxes ), shuffleIndex );
+                }
                 else
                 {
-                    roleAxes = FS::NativeExec<I>( FS_BIND_INTRINSIC( _mm_shuffle_epi8 ), FS::Constant<std::int32_t>( 0xC6874B1B, 0xC6876C2D, 0xC99C4B1E, 0xD88D4E1B ), shuffleIndex );
+                    roleAxes = LookUpBytes<16>( kRoleAxes, shuffleIndex );
                 }
             }
             else
@@ -509,11 +519,11 @@ namespace FastNoise
                 }
             };
 
-            F valueAB = FS::FMulAdd( caseConstant( pIdxNegAB, sFillABC, eFillABC ), f3, FS::FMulAdd( caseConstant( pFillAB, sFillABC, eFillABC ), f12, caseConstant( pIdxPosAB, sIdxABC, eIdxABC ) * f0 ) );
-            valueA = FS::FMulAdd( F( kDeltaUnindexedFillerToDiagonal ), f1, valueAB );
-            valueB = FS::FMulAdd( F( kDeltaUnindexedFillerToDiagonal ), f2, valueAB );
-            valueC = FS::FMulAdd( caseConstant( pIdxNegC, sDiagABC, eDiagABC ), f3, FS::FMulAdd( caseConstant( pFillC, sFillABC, eFillABC ), f12, caseConstant( pIdxPosC, sIdxABC, eIdxABC ) * f0 ) );
-            valueD = FS::FMulAdd( caseConstant( pIdxNegD, sFillD, eFillD ), f3, FS::FMulAdd( caseConstant( pFillD, sFillD, eFillD ), f12, caseConstant( pIdxPosD, sIdxD, eIdxD ) * f0 ) );
+            F valueAB = Fused::FMulAdd( caseConstant( pIdxNegAB, sFillABC, eFillABC ), f3, Fused::FMulAdd( caseConstant( pFillAB, sFillABC, eFillABC ), f12, caseConstant( pIdxPosAB, sIdxABC, eIdxABC ) * f0 ) );
+            valueA = Fused::FMulAdd( F( kDeltaUnindexedFillerToDiagonal ), f1, valueAB );
+            valueB = Fused::FMulAdd( F( kDeltaUnindexedFillerToDiagonal ), f2, valueAB );
+            valueC = Fused::FMulAdd( caseConstant( pIdxNegC, sDiagABC, eDiagABC ), f3, Fused::FMulAdd( caseConstant( pFillC, sFillABC, eFillABC ), f12, caseConstant( pIdxPosC, sIdxABC, eIdxABC ) * f0 ) );
+            valueD = Fused::FMulAdd( caseConstant( pIdxNegD, sFillD, eFillD ), f3, Fused::FMulAdd( caseConstant( pFillD, sFillD, eFillD ), f12, caseConstant( pIdxPosD, sIdxD, eIdxD ) * f0 ) );
         }
 
         I valueIndexX = ( indexPermutation8 >> 1 ); // & I( 0x3 );
@@ -523,10 +533,10 @@ namespace FastNoise
         I valueIndexSumXYZ = valueIndexX + valueIndexY + valueIndexZ;
 
         multiplier ^= finalSign;
-        valueX = FS::FMulAdd( multiplier, FS::SelectHighBit( valueIndexX << 31, FS::SelectHighBit( valueIndexX << 30, valueD, valueB ), FS::SelectHighBit( valueIndexX << 30, valueC, valueA ) ), valueX );
-        valueY = FS::FMulAdd( multiplier, FS::SelectHighBit( valueIndexY << 31, FS::SelectHighBit( valueIndexY << 30, valueD, valueB ), FS::SelectHighBit( valueIndexY << 30, valueC, valueA ) ), valueY );
-        valueZ = FS::FMulAdd( multiplier, FS::SelectHighBit( valueIndexZ << 31, FS::SelectHighBit( valueIndexZ << 30, valueD, valueB ), FS::SelectHighBit( valueIndexZ << 30, valueC, valueA ) ), valueZ );
-        valueW = FS::FMulAdd( multiplier, FS::SelectHighBit( valueIndexSumXYZ << 31, FS::SelectHighBit( valueIndexSumXYZ << 30, valueD, valueB ), FS::SelectHighBit( valueIndexSumXYZ << 30, valueA, valueC ) ), valueW );
+        valueX = Fused::FMulAdd( multiplier, FS::SelectHighBit( valueIndexX << 31, FS::SelectHighBit( valueIndexX << 30, valueD, valueB ), FS::SelectHighBit( valueIndexX << 30, valueC, valueA ) ), valueX );
+        valueY = Fused::FMulAdd( multiplier, FS::SelectHighBit( valueIndexY << 31, FS::SelectHighBit( valueIndexY << 30, valueD, valueB ), FS::SelectHighBit( valueIndexY << 30, valueC, valueA ) ), valueY );
+        valueZ = Fused::FMulAdd( multiplier, FS::SelectHighBit( valueIndexZ << 31, FS::SelectHighBit( valueIndexZ << 30, valueD, valueB ), FS::SelectHighBit( valueIndexZ << 30, valueC, valueA ) ), valueZ );
+        valueW = Fused::FMulAdd( multiplier, FS::SelectHighBit( valueIndexSumXYZ << 31, FS::SelectHighBit( valueIndexSumXYZ << 30, valueD, valueB ), FS::SelectHighBit( valueIndexSumXYZ << 30, valueA, valueC ) ), valueW );
     }
 
     template<FastSIMD::FeatureSet SIMD = FastSIMD::FeatureSetDefault()>
