@@ -13,6 +13,10 @@ namespace FastNoise
         static constexpr int W = (int)0xF7A62279;
 
         static constexpr int Lookup[] = { X,Y,Z,W };
+
+        // Without it many lattice points have the same or the negated hash key as their mirror image at the origin, and noises repeat
+        // themselves there. With it the mirror centre is almost 100 million cells away
+        static constexpr int Start = 0x5F356495;
     }
 
     namespace HashMultiplier
@@ -111,6 +115,13 @@ namespace FastNoise
         {
             return FS::Convert<std::int32_t>( floored );
         }
+    }
+
+    // The primed coordinate of a cell on an axis, a step to the next cell adds Primes::Lookup[axis]
+    template<typename I>
+    FS_FORCEINLINE static I PrimeCoord( I cell, int axis )
+    {
+        return cell * I( Primes::Lookup[axis] ) + I( Primes::Start );
     }
 
     // The hash and interpolation helpers are templated on the register type so they also work on the native

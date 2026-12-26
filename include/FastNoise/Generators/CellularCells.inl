@@ -20,7 +20,7 @@
 
 namespace FastNoise
 {
-    // Hash of a cell, key = seed ^ the primed coordinates of the cell's centre (centre * Primes::Lookup[d])
+    // Hash of a cell, key = seed ^ the primed coordinates of the cell's centre, see PrimeCoord()
     // What the bits of a hash are used for is only known to CellPointDirection(), CellSizeJitter() and CellValue()
     template<typename I>
     FS_FORCEINLINE static I CellHash( I key )
@@ -280,7 +280,7 @@ namespace FastNoise
         {
             int32v cell = FS::Convert<int32_t>( in.pos[d] );
             float32v centre = FS::Convert<float>( cell );
-            int32v primed = cell * int32v( Primes::Lookup[d] );
+            int32v primed = PrimeCoord( cell, d );
             int32v seed = d == 0 ? in.seed : int32v( 0 );
 
             int32v primedStep( -Primes::Lookup[d] );

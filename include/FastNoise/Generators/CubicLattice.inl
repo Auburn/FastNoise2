@@ -43,7 +43,7 @@ namespace FastNoise
 
         FS_FORCEINLINE LatticeCorners( const I& seed, const I* cell, const F* cellOffset ) : seed( seed )
         {
-            ( ( primed[AXIS][0] = cell[AXIS] * I( Primes::Lookup[AXIS] ) ), ... );
+            ( ( primed[AXIS][0] = PrimeCoord( cell[AXIS], AXIS ) ), ... );
             ( ( primed[AXIS][1] = primed[AXIS][0] + I( Primes::Lookup[AXIS] ) ), ... );
             ( ( offset[AXIS][0] = cellOffset[AXIS] ), ... );
             ( ( offset[AXIS][1] = cellOffset[AXIS] - F( 1 ) ), ... );
