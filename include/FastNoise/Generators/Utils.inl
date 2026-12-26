@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cfloat>
 #include <climits>
 
 namespace FastNoise
@@ -125,7 +126,8 @@ namespace FastNoise
         {
             float32v invSqrt = FS::InvSqrt( sqrDist );
 
-            return FS::Masked( sqrDist != float32v( 0 ), sqrDist * invSqrt );
+            // InvSqrt of a denormal is infinite before AVX512
+            return FS::Masked( sqrDist >= float32v( FLT_MIN ), sqrDist * invSqrt );
         }
         else
         {
