@@ -1,5 +1,5 @@
 #include "Simplex.h"
-#include "Utils.inl"
+#include "Gradient.inl"
 
 template<FastSIMD::FeatureSet SIMD>
 class FastSIMD::DispatchClass<Simplex, SIMD> final : public virtual Simplex, public DispatchClass<VariableRange<Seeded<ScalableGenerator>>, SIMD>

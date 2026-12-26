@@ -2,7 +2,7 @@
 #include <array>
 
 #include "Cellular.h"
-#include "Utils.inl"
+#include "Distance.inl"
 
 template<FastSIMD::FeatureSet SIMD, typename PARENT>
 class FastSIMD::DispatchClass<Cellular<PARENT>, SIMD> : public virtual Cellular<PARENT>, public DispatchClass<PARENT, SIMD>
