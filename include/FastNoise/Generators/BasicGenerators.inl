@@ -125,6 +125,12 @@ class FastSIMD::DispatchClass<DistanceToPoint, SIMD> final : public virtual Dist
     template<size_t... I, typename... P>
     FS_FORCEINLINE float32v GenT( std::index_sequence<I...>, int32v seed, P... pos ) const
     {
+        // A constant point has its own path, see CombineSourceValues
+        if( ( !mPoint[I].simdGeneratorPtr && ... ) && !mMinkowskiP.simdGeneratorPtr )
+        {
+            return CalcDistance( mDistanceFunction, float32v( mMinkowskiP.constant ), ( pos - float32v( mPoint[I].constant ) )... );
+        }
+
         float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, seed, pos... );
 
         // Braced init evaluates left to right; expanding into the call is right to left on the MS ABI, which changes fast-math output

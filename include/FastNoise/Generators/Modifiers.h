@@ -479,8 +479,8 @@ namespace FastNoise
             this->AddGeneratorSource( "Source", &GeneratorCache::SetSource );
 
             description =
-                "Caches the output of the source generator. If the same input coordinates and seed are\n"
-                "requested again, the cached value is returned, improving performance for complex source generators";
+                "Caches the output of the source generator. If the same input coordinates and seed are requested\n"
+                "again by another node, the cached value is returned, improving performance for complex source generators";
         }
     };
 #endif

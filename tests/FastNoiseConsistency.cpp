@@ -153,6 +153,24 @@ struct Checker
         }
     }
 
+    // Two trees that must give the same noise
+    void Same( const std::string& name, const NodeFn& makeRef, const NodeFn& make, const std::vector<FeatureSet>& levels )
+    {
+        SmartNode<> refNode = makeRef( levels[0] );
+        for( const Points& points : kPoints )
+        {
+            std::vector<int> order( points.Size() );
+            std::iota( order.begin(), order.end(), 0 );
+            std::vector<float> ref( order.size() ), out( order.size() );
+            Array( refNode, points.dims, points.pos, 0, points.Size(), ref.data() );
+            for( FeatureSet level : levels )
+            {
+                Array( make( level ), points.dims, points.pos, 0, points.Size(), out.data() );
+                Row( name + " " + std::to_string( points.dims ) + "D " + FastSIMD::GetFeatureSetString( level ), refNode, points.dims, points.pos, ref, out, order );
+            }
+        }
+    }
+
     void Node( const std::string& name, const NodeFn& make, const std::vector<FeatureSet>& levels )
     {
         SmartNode<> refNode = make( levels[0] );
@@ -395,6 +413,51 @@ int main( int argc, char** argv )
         root->SetRHS( add );
         return SmartNode<>( root );
     } );
+
+    auto same = [&]( const std::string& name, const NodeFn& makeRef, const NodeFn& make ) {
+        if( name.find( filter ) != std::string::npos )
+        {
+            checker.Same( name, makeRef, make, levels );
+        }
+    };
+
+    // A cache inside the source of another cache, then read again on its own at the same position
+    auto nestedCaches = [&]( bool cached, bool innerFirst ) -> NodeFn {
+        return [=]( FeatureSet f ) {
+            auto wrap = [&]( SmartNode<> source ) {
+                auto cache = FastNoise::New<FastNoise::GeneratorCache>( f );
+                cache->SetSource( source );
+                return cached ? SmartNode<>( cache ) : source;
+            };
+            SmartNode<> inner = wrap( input( f ) );
+            auto multiply = FastNoise::New<FastNoise::Multiply>( f );
+            multiply->SetLHS( inner );
+            multiply->SetRHS( 3.f );
+            SmartNode<> outer = wrap( multiply );
+            auto subtract = FastNoise::New<FastNoise::Subtract>( f );
+            subtract->SetLHS( innerFirst ? inner : outer );
+            subtract->SetRHS( innerFirst ? outer : inner );
+            return SmartNode<>( subtract );
+        };
+    };
+    same( "Nested GeneratorCache, inner first", nestedCaches( false, true ), nestedCaches( true, true ) );
+    same( "Nested GeneratorCache, outer first", nestedCaches( false, false ), nestedCaches( true, false ) );
+
+    // A source that changes between two calls at the same position
+    for( FeatureSet level : levels )
+    {
+        auto source = FastNoise::New<FastNoise::Simplex>( level );
+        auto cache = FastNoise::New<FastNoise::GeneratorCache>( level );
+        cache->SetSource( source );
+        cache->GenSingle2D( 12.5f, 33, kSeed );
+        source->SetScale( 7 );
+        checker.rows++;
+        if( cache->GenSingle2D( 12.5f, 33, kSeed ) != source->GenSingle2D( 12.5f, 33, kSeed ) )
+        {
+            printf( "FAIL %s: GeneratorCache returns the value from before its source changed\n", FastSIMD::GetFeatureSetString( level ) );
+            checker.failedRows++;
+        }
+    }
 
     // Nothing to generate: no output is written, the range is empty and the call returns
     for( FeatureSet level : levels )
