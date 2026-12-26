@@ -1,18 +1,73 @@
+#include <tuple>
+
 #include "DomainWarp.h"
-#include "Utils.inl"
+#include "CubicLattice.inl"
 
 template<FastSIMD::FeatureSet SIMD>
 class FastSIMD::DispatchClass<DomainWarp, SIMD> : public virtual DomainWarp, public DispatchClass<Seeded<ScalableGenerator>, SIMD>
 {
-    FASTNOISE_IMPL_GEN_T;
+    using GenResult = typename DispatchClass<Generator, SIMD>::GenResult;
+
+    // Each final warp class implements WarpVector( seed, x, y[, z[, w]] ): the warp vector at scaled positions as a std::array,
+    // every axis in [-1, 1] except for a case of DomainWarpSimplex, see SimplexWarpVector(). Seed offset, amplitude, axis scale and strength are the same for all of them and only applied here.
+    // Adds the scaled vector to the positions in out and returns its squared length before scaling
+    template<typename WARP, typename... P>
+    static GenResult FS_VECTORCALL WarpFn( const DispatchClass* warp, float32v* out, int32v seed, float32v warpAmp, P... pos )
+    {
+        const WARP& self = *static_cast<const WARP*>( warp );
+        std::array<float32v, sizeof...( P )> warpVector = self.WarpVector( seed + int32v( self.mSeedOffset ), pos... );
+
+        float32v strength( 0 );
+        for( size_t i = 0; i < sizeof...( P ); i++ )
+        {
+            out[i] = FS::FMulAdd( warpVector[i], warpAmp * float32v( self.mAxisScale[i] ), out[i] );
+            strength = FS::FMulAdd( warpVector[i], warpVector[i], strength );
+        }
+        return DispatchClass<Generator, SIMD>::ToGenResult( strength );
+    }
 
     template<typename... P>
-    FS_FORCEINLINE float32v GenT( int32v seed, P... pos ) const
-    {
-        // Seed offset is applied inside Warp() so it also applies when called from DomainWarpFractal
-        Warp( seed, this->GetSourceValue( mWarpAmplitude, seed, pos... ), ( pos * float32v( this->mFrequency ) )..., pos... );
+    using WarpFnPtr = GenResult( FS_VECTORCALL* )( const DispatchClass*, float32v*, int32v, float32v, P... );
 
-        return this->GetSourceValue( mSource, seed, pos...);
+    std::tuple<WarpFnPtr<float32v, float32v>, WarpFnPtr<float32v, float32v, float32v>, WarpFnPtr<float32v, float32v, float32v, float32v>> mWarpFns;
+
+    template<typename WARP, size_t... I>
+    static FS_FORCEINLINE float32v WarpedSource( const WARP& self, std::index_sequence<I...>, int32v seed, const float32v* warpPos )
+    {
+        return self.GetSourceValue( self.mSource, seed, warpPos[I]... );
+    }
+
+protected:
+    // Called by the constructor of the final class, sets its Warp functions along with its Gen functions
+    template<typename WARP>
+    void SetGenFns()
+    {
+        DispatchClass<Generator, SIMD>::template SetGenFns<WARP>();
+        mWarpFns = { &WarpFn<WARP, float32v, float32v>, &WarpFn<WARP, float32v, float32v, float32v>, &WarpFn<WARP, float32v, float32v, float32v, float32v> };
+    }
+
+    // GenT of the final warp classes, they pass their own type: WarpFn is called directly and members are read at fixed offsets
+    template<typename WARP, typename... P>
+    FS_FORCEINLINE float32v WarpGenT( int32v seed, P... pos ) const
+    {
+        const WARP& self = static_cast<const WARP&>( *this );
+        float32v warpAmp( self.mWarpAmplitude.constant );
+
+        if( self.mWarpAmplitude.simdGeneratorPtr )
+        {
+            warpAmp = self.GetSourceValue( self.mWarpAmplitude, seed, pos... );
+
+            // Warping by 0 doesn't move the position, skip it if the amplitude is 0 in every lane (e.g. masked regions)
+            if( !FS::AnyMask( warpAmp != float32v( 0 ) ) )
+            {
+                return self.GetSourceValue( self.mSource, seed, pos... );
+            }
+        }
+
+        float32v warpPos[] = { pos... };
+        WarpFn<WARP>( this, warpPos, seed, warpAmp, ( pos * float32v( self.mFrequency ) )... );
+
+        return WarpedSource( self, std::index_sequence_for<P...>(), seed, warpPos );
     }
 
 public:
@@ -20,188 +75,86 @@ public:
     const FastNoise::HybridSource& GetWarpAmplitude() const { return mWarpAmplitude; }
     const FastNoise::GeneratorSource& GetWarpSource() const { return mSource; }
 
-    virtual float32v FS_VECTORCALL Warp( int32v seed, float32v warpAmp, float32v x, float32v y, float32v& xOut, float32v& yOut ) const = 0;
-    virtual float32v FS_VECTORCALL Warp( int32v seed, float32v warpAmp, float32v x, float32v y, float32v z, float32v& xOut, float32v& yOut, float32v& zOut ) const = 0;
-    virtual float32v FS_VECTORCALL Warp( int32v seed, float32v warpAmp, float32v x, float32v y, float32v z, float32v w, float32v& xOut, float32v& yOut, float32v& zOut, float32v& wOut ) const = 0;
+    // One octave of DomainWarpFractal: moves the positions in out by the warp at pos, returns the warp's strength (see WarpFn)
+    template<typename... P>
+    FS_FORCEINLINE float32v Warp( float32v* out, int32v seed, float32v warpAmp, P... pos ) const
+    {
+        return std::get<WarpFnPtr<P...>>( mWarpFns )( this, out, seed, warpAmp, pos... );
+    }
 };
+
+namespace FastNoise
+{
+    struct WarpGradientLattice
+    {
+        static constexpr LatticeBlockDims kBlocks = kWarpGradientBlocks;
+        static constexpr bool kUsesOffset = false;
+        static constexpr bool kSplit4D = true;
+
+        template<typename F>
+        FS_FORCEINLINE static F Fade( F t )
+        {
+            return InterpHermite( t );
+        }
+
+        template<typename I>
+        FS_FORCEINLINE static I Hash( I seed, I primed )
+        {
+            return HashPrimesHB( seed, primed );
+        }
+
+        template<typename I, typename... F>
+        FS_FORCEINLINE static auto Corner( I hash, F... )
+        {
+            return RandomVector( hash, std::index_sequence_for<F...>{} );
+        }
+
+        template<typename I, size_t... AXIS>
+        FS_FORCEINLINE static auto RandomVector( I hash, std::index_sequence<AXIS...> )
+        {
+            return std::array{ DecodeAxis<sizeof...( AXIS ), AXIS>( hash )... };
+        }
+
+        // The hash is split into one field of bits per axis, from 0 to kMax<D>
+        template<int D>
+        static constexpr int kShift = ( 32 + D - 1 ) / D;
+        template<int D>
+        static constexpr int kMax = ( 1 << ( 32 - kShift<D> * ( D - 1 ) ) ) - 1;
+
+        // Not all compilers drop a shift by 0 or the redundant mask of the top field
+        template<int D, int AXIS, typename I>
+        FS_FORCEINLINE static auto DecodeAxis( I hash )
+        {
+            if constexpr( AXIS > 0 ) hash = FS::BitShiftRightZeroExtend( hash, kShift<D> * AXIS );
+            if constexpr( AXIS < D - 1 ) hash &= I( kMax<D> );
+            return FS::Convert<float>( hash );
+        }
+
+        // From [0, kMax<D>] to [-1, 1]
+        template<typename F, size_t D, size_t... AXIS>
+        FS_FORCEINLINE static std::array<F, D> Normalise( const std::array<F, D>& vector, std::index_sequence<AXIS...> )
+        {
+            return { FS::FMulSub( vector[AXIS], F( 2.0f / kMax<D> ), F( 1 ) )... };
+        }
+    };
+}
 
 template<FastSIMD::FeatureSet SIMD>
 class FastSIMD::DispatchClass<DomainWarpGradient, SIMD> final : public virtual DomainWarpGradient, public DispatchClass<DomainWarp, SIMD>
 {
+    FASTNOISE_IMPL_GEN_T;
+
+    template<typename... P>
+    FS_FORCEINLINE float32v GenT( int32v seed, P... pos ) const
+    {
+        return this->template WarpGenT<DispatchClass>( seed, pos... );
+    }
+
 public:
-    float32v FS_VECTORCALL Warp( int32v seed, float32v warpAmp, float32v x, float32v y, float32v& xOut, float32v& yOut ) const
+    template<typename... P>
+    FS_FORCEINLINE std::array<float32v, sizeof...( P )> WarpVector( int32v seed, P... pos ) const
     {
-        seed += int32v( mSeedOffset );
-        float32v xs = FS::Floor( x );
-        float32v ys = FS::Floor( y );
-
-        int32v x0 = FS::Convert<int32_t>( xs ) * int32v( Primes::X );
-        int32v y0 = FS::Convert<int32_t>( ys ) * int32v( Primes::Y );
-        int32v x1 = x0 + int32v( Primes::X );
-        int32v y1 = y0 + int32v( Primes::Y );
-
-        float32v xs1 = InterpHermite( x - xs );
-        float32v ys1 = InterpHermite( y - ys );
-        float32v xs0 = float32v( 1 ) - xs1;
-        float32v ys0 = float32v( 1 ) - ys1;
-
-        float32v normalise( 1.0f / (0xffff / 2.0f) );
-
-    #define GRADIENT_COORD( _x, _y )\
-        int32v hash##_x##_y = HashPrimesHB(seed, x##_x, y##_y );\
-        float32v contrib##_x##_y = xs##_x * ys##_y;\
-        xWarp = FS::FMulAdd( contrib##_x##_y, FS::Convert<float>( hash##_x##_y & int32v( 0xffff ) ), xWarp );\
-        yWarp = FS::FMulAdd( contrib##_x##_y, FS::Convert<float>( FS::BitShiftRightZeroExtend( hash##_x##_y, 16 ) ), yWarp )
-
-        int32v hash00 = HashPrimesHB(seed, x0, y0 );
-        float32v contrib00 = xs0 * ys0;
-        float32v xWarp = contrib00 * FS::Convert<float>( hash00 & int32v( 0xffff ) );
-        float32v yWarp = contrib00 * FS::Convert<float>( FS::BitShiftRightZeroExtend( hash00, 16 ) );
-
-        GRADIENT_COORD( 1, 0 );
-        GRADIENT_COORD( 0, 1 );
-        GRADIENT_COORD( 1, 1 );
-
-    #undef GRADIENT_COORD
-
-        xWarp = FS::FMulSub( xWarp, normalise, float32v( 1 ) );
-        yWarp = FS::FMulSub( yWarp, normalise, float32v( 1 ) );
-
-        xOut = FS::FMulAdd( xWarp, warpAmp * float32v( this->mAxisScale[0] ), xOut );
-        yOut = FS::FMulAdd( yWarp, warpAmp * float32v( this->mAxisScale[1] ), yOut );
-
-        return FS::FMulAdd( xWarp, xWarp, yWarp * yWarp );
-    }
-            
-    float32v FS_VECTORCALL Warp( int32v seed, float32v warpAmp, float32v x, float32v y, float32v z, float32v& xOut, float32v& yOut, float32v& zOut ) const
-    {
-        seed += int32v( mSeedOffset );
-        float32v xs = FS::Floor( x );
-        float32v ys = FS::Floor( y );
-        float32v zs = FS::Floor( z );
-
-        int32v x0 = FS::Convert<int32_t>( xs ) * int32v( Primes::X );
-        int32v y0 = FS::Convert<int32_t>( ys ) * int32v( Primes::Y );
-        int32v z0 = FS::Convert<int32_t>( zs ) * int32v( Primes::Z );
-        int32v x1 = x0 + int32v( Primes::X );
-        int32v y1 = y0 + int32v( Primes::Y );
-        int32v z1 = z0 + int32v( Primes::Z );
-
-        float32v xs1 = InterpHermite( x - xs );
-        float32v ys1 = InterpHermite( y - ys );
-        float32v zs1 = InterpHermite( z - zs );
-        float32v xs0 = float32v( 1 ) - xs1;
-        float32v ys0 = float32v( 1 ) - ys1;
-        float32v zs0 = float32v( 1 ) - zs1;
-
-        float32v normalise( 1.0f / (0x3ff / 2.0f) );
-
-    #define GRADIENT_COORD( _x, _y, _z )\
-        int32v hash##_x##_y##_z = HashPrimesHB( seed, x##_x, y##_y, z##_z );\
-        float32v contrib##_x##_y##_z = xs##_x * ys##_y * zs##_z;\
-        xWarp = FS::FMulAdd( contrib##_x##_y##_z, FS::Convert<float>( hash##_x##_y##_z & int32v( 0x3ff ) ), xWarp );\
-        yWarp = FS::FMulAdd( contrib##_x##_y##_z, FS::Convert<float>( (hash##_x##_y##_z >> 11) & int32v( 0x3ff ) ), yWarp );\
-        zWarp = FS::FMulAdd( contrib##_x##_y##_z, FS::Convert<float>( FS::BitShiftRightZeroExtend( hash##_x##_y##_z, 22 ) ), zWarp )
-
-        int32v hash000 = HashPrimesHB( seed, x0, y0, z0 );
-        float32v contrib000 = xs0 * ys0 * zs0;
-        float32v xWarp = contrib000 * FS::Convert<float>( hash000 & int32v( 0x3ff ) );
-        float32v yWarp = contrib000 * FS::Convert<float>( (hash000 >> 11) & int32v( 0x3ff ) );
-        float32v zWarp = contrib000 * FS::Convert<float>( FS::BitShiftRightZeroExtend( hash000, 22 ) );
-
-        GRADIENT_COORD( 1, 0, 0 );
-        GRADIENT_COORD( 0, 1, 0 );
-        GRADIENT_COORD( 1, 1, 0 );
-        GRADIENT_COORD( 0, 0, 1 );
-        GRADIENT_COORD( 1, 0, 1 );
-        GRADIENT_COORD( 0, 1, 1 );
-        GRADIENT_COORD( 1, 1, 1 );
-
-    #undef GRADIENT_COORD
-
-        xWarp = FS::FMulSub( xWarp, normalise, float32v( 1 ) );
-        yWarp = FS::FMulSub( yWarp, normalise, float32v( 1 ) );
-        zWarp = FS::FMulSub( zWarp, normalise, float32v( 1 ) );
-
-        xOut = FS::FMulAdd( xWarp, warpAmp * float32v( this->mAxisScale[0] ), xOut );
-        yOut = FS::FMulAdd( yWarp, warpAmp * float32v( this->mAxisScale[1] ), yOut );
-        zOut = FS::FMulAdd( zWarp, warpAmp * float32v( this->mAxisScale[2] ), zOut );
-
-        return FS::FMulAdd( xWarp, xWarp, FS::FMulAdd( yWarp, yWarp, zWarp * zWarp ) );
-    }
-            
-    float32v FS_VECTORCALL Warp( int32v seed, float32v warpAmp, float32v x, float32v y, float32v z, float32v w, float32v& xOut, float32v& yOut, float32v& zOut, float32v& wOut ) const
-    {
-        seed += int32v( mSeedOffset );
-        float32v xs = FS::Floor( x );
-        float32v ys = FS::Floor( y );
-        float32v zs = FS::Floor( z );
-        float32v ws = FS::Floor( w );
-
-        int32v x0 = FS::Convert<int32_t>( xs ) * int32v( Primes::X );
-        int32v y0 = FS::Convert<int32_t>( ys ) * int32v( Primes::Y );
-        int32v z0 = FS::Convert<int32_t>( zs ) * int32v( Primes::Z );
-        int32v w0 = FS::Convert<int32_t>( ws ) * int32v( Primes::W );
-        int32v x1 = x0 + int32v( Primes::X );
-        int32v y1 = y0 + int32v( Primes::Y );
-        int32v z1 = z0 + int32v( Primes::Z );
-        int32v w1 = w0 + int32v( Primes::W );
-
-        float32v xs1 = InterpHermite( x - xs );
-        float32v ys1 = InterpHermite( y - ys );
-        float32v zs1 = InterpHermite( z - zs );
-        float32v ws1 = InterpHermite( w - ws );
-        float32v xs0 = float32v( 1 ) - xs1;
-        float32v ys0 = float32v( 1 ) - ys1;
-        float32v zs0 = float32v( 1 ) - zs1;
-        float32v ws0 = float32v( 1 ) - ws1;
-
-        float32v normalise( 1.0f / (0xff / 2.0f) );
-
-    #define GRADIENT_COORD( _x, _y, _z, _w )\
-        int32v hash##_x##_y##_z##_w = HashPrimesHB( seed, x##_x, y##_y, z##_z, w##_w );\
-        float32v contrib##_x##_y##_z##_w = xs##_x * ys##_y * zs##_z * ws##_w;\
-        xWarp = FS::FMulAdd( contrib##_x##_y##_z##_w, FS::Convert<float>( hash##_x##_y##_z##_w & int32v( 0xff ) ), xWarp );\
-        yWarp = FS::FMulAdd( contrib##_x##_y##_z##_w, FS::Convert<float>( (hash##_x##_y##_z##_w >> 8) & int32v( 0xff ) ), yWarp );\
-        zWarp = FS::FMulAdd( contrib##_x##_y##_z##_w, FS::Convert<float>( (hash##_x##_y##_z##_w >> 16) & int32v( 0xff ) ), zWarp );\
-        wWarp = FS::FMulAdd( contrib##_x##_y##_z##_w, FS::Convert<float>( FS::BitShiftRightZeroExtend( hash##_x##_y##_z##_w, 24 ) ), wWarp )
-
-        int32v hash0000 = HashPrimesHB( seed, x0, y0, z0, w0 );
-        float32v contrib0000 = xs0 * ys0 * zs0 * ws0;
-        float32v xWarp = contrib0000 * FS::Convert<float>( hash0000 & int32v( 0xff ) );
-        float32v yWarp = contrib0000 * FS::Convert<float>( (hash0000 >> 8) & int32v( 0xff ) );
-        float32v zWarp = contrib0000 * FS::Convert<float>( (hash0000 >> 16) & int32v( 0xff ) );
-        float32v wWarp = contrib0000 * FS::Convert<float>( FS::BitShiftRightZeroExtend( hash0000, 24 ) );
-
-        GRADIENT_COORD( 1, 0, 0, 0 );
-        GRADIENT_COORD( 0, 1, 0, 0 );
-        GRADIENT_COORD( 1, 1, 0, 0 );
-        GRADIENT_COORD( 0, 0, 1, 0 );
-        GRADIENT_COORD( 1, 0, 1, 0 );
-        GRADIENT_COORD( 0, 1, 1, 0 );
-        GRADIENT_COORD( 1, 1, 1, 0 );
-        GRADIENT_COORD( 0, 0, 0, 1 );
-        GRADIENT_COORD( 1, 0, 0, 1 );
-        GRADIENT_COORD( 0, 1, 0, 1 );
-        GRADIENT_COORD( 1, 1, 0, 1 );
-        GRADIENT_COORD( 0, 0, 1, 1 );
-        GRADIENT_COORD( 1, 0, 1, 1 );
-        GRADIENT_COORD( 0, 1, 1, 1 );
-        GRADIENT_COORD( 1, 1, 1, 1 );
-
-    #undef GRADIENT_COORD
-
-        xWarp = FS::FMulSub( xWarp, normalise, float32v( 1 ) );
-        yWarp = FS::FMulSub( yWarp, normalise, float32v( 1 ) );
-        zWarp = FS::FMulSub( zWarp, normalise, float32v( 1 ) );
-        wWarp = FS::FMulSub( wWarp, normalise, float32v( 1 ) );
-
-        xOut = FS::FMulAdd( xWarp, warpAmp * float32v( this->mAxisScale[0] ), xOut );
-        yOut = FS::FMulAdd( yWarp, warpAmp * float32v( this->mAxisScale[1] ), yOut );
-        zOut = FS::FMulAdd( zWarp, warpAmp * float32v( this->mAxisScale[2] ), zOut );
-        wOut = FS::FMulAdd( wWarp, warpAmp * float32v( this->mAxisScale[3] ), wOut );
-
-        return FS::FMulAdd( xWarp, xWarp, FS::FMulAdd( yWarp, yWarp, FS::FMulAdd( zWarp, zWarp, wWarp * wWarp ) ) );
+        std::index_sequence_for<P...> axis;
+        return WarpGradientLattice::Normalise( GenLattice<WarpGradientLattice>( seed, { pos... }, axis ), axis );
     }
 };
-
