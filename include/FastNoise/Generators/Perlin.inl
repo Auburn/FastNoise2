@@ -39,7 +39,7 @@ class FastSIMD::DispatchClass<Perlin, SIMD> final : public virtual Perlin, publi
     FS_FORCEINLINE float32v FS_VECTORCALL GenT( int32v seed, P... pos ) const
     {
         constexpr int D = sizeof...( P );
-        constexpr float kBounding = D == 2 ? 1.726796627044677734375f : D == 3 ? 1.0363423824310302734375f : 1.33858621120452880859375f;
+        constexpr float kBounding = D == 2 ? 1.726796627044677734375f : D == 3 ? 1.5f : 1.33858621120452880859375f;
 
         seed += int32v( mSeedOffset );
         this->ScalePositions( this, pos... );

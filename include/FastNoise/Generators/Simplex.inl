@@ -30,7 +30,7 @@ class FastSIMD::DispatchClass<Simplex, SIMD> final : public virtual Simplex, pub
 
         float32v value = SumSimplexVertices<GradientDotSum<float32v, int32v>>( seed, pos... );
 
-        constexpr float kBounding[] = { 0.0261208079755306243896484375f, 0.030586399137973785400390625f, 0.036730043590068817138671875f }; // 2D, 3D, 4D
+        constexpr float kBounding[] = { 0.0261208079755306243896484375f, 0.04342977f, 0.036730043590068817138671875f }; // 2D, 3D, 4D
         constexpr float kBound = kBounding[sizeof...( P ) - 2];
 
         return this->ScaleOutput( this, value, -kBound, kBound );
@@ -50,7 +50,7 @@ class FastSIMD::DispatchClass<SuperSimplex, SIMD> final : public virtual SuperSi
 
         float32v value = SumSuperSimplexVertices<GradientDotSum<float32v, int32v>>( seed, pos... );
 
-        constexpr float kBounding[] = { 0.14084912836551666259765625f, 0.0069091119803488254547119140625f, 0.011310013942420482635498046875f }; // 2D, 3D, 4D
+        constexpr float kBounding[] = { 0.14084912836551666259765625f, 0.009392746f, 0.011310013942420482635498046875f }; // 2D, 3D, 4D
         constexpr float kBound = kBounding[sizeof...( P ) - 2];
 
         return this->ScaleOutput( this, value, -kBound, kBound );
