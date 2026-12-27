@@ -34,7 +34,8 @@ jobs:
             cmake_options: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
           - os: ubuntu-latest
             name: Linux64-Clang
-            cmake_options: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+            # Clang 21, the default on ubuntu-26.04, crashes when compiling Magnum
+            cmake_options: -DCMAKE_C_COMPILER=clang-22 -DCMAKE_CXX_COMPILER=clang++-22
           - os: macos-15-intel
             name: MacOS64-Clang
             cmake_options: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
