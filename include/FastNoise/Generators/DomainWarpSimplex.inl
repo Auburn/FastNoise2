@@ -1,5 +1,5 @@
 #include "DomainWarpSimplex.h"
-#include "Gradient.inl"
+#include "SimplexLattice.inl"
 
 namespace FastNoise
 {
