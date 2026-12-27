@@ -219,6 +219,33 @@ public:
         return simdGen->Gen( seed, pos... );
     }
 
+    // Returns op( source, inputs... ) with the values at pos, for sources = std::tie( source, inputs... )
+    // An input is a possible call that the positions and the values so far have to be kept across, also when it turns out to be a
+    // constant. So there is a path for when all inputs are constant, with only the source call. It passes the inputs to op as float
+    template<typename... T, typename OP, typename... POS>
+    static FS_FORCEINLINE float32v CombineSourceValues( const std::tuple<T...>& sources, OP op, int32v seed, POS... pos )
+    {
+        return CombineSourceValues( std::make_index_sequence<sizeof...( T ) - 1>(), sources, op, seed, pos... );
+    }
+
+    template<size_t... I, typename... T, typename OP, typename... POS>
+    static FS_FORCEINLINE float32v CombineSourceValues( std::index_sequence<I...>, const std::tuple<T...>& sources, OP op, int32v seed, POS... pos )
+    {
+        // With && instead of & clang moves this path out of line (Remap up to 1.25x slower)
+        if( ( ( std::get<I + 1>( sources ).simdGeneratorPtr == nullptr ) & ... ) )
+        {
+            // Read before the source call, otherwise clang merges the source calls of both paths
+            float constants[] = { std::get<I + 1>( sources ).constant... };
+
+            return op( GetSourceValue( std::get<0>( sources ), seed, pos... ), constants[I]... );
+        }
+
+        float32v source = GetSourceValue( std::get<0>( sources ), seed, pos... );
+        float32v inputs[] = { GetSourceValue( std::get<I + 1>( sources ), seed, pos... )... };
+
+        return op( source, inputs[I]... );
+    }
+
     template<typename T>
     static FS_FORCEINLINE const DispatchClass<T, SIMD>* GetSourceSIMD( const FastNoise::GeneratorSourceT<T>& memberVariable )
     {
@@ -227,6 +254,19 @@ public:
 
         auto simdT = static_cast<const FastSIMD::DispatchClass<T, SIMD>*>( simdGen );
         return simdT;
+    }
+
+    // Called once by every public Gen function. The count tells GeneratorCache which values are from the current call: between calls the
+    // sources can change, and a freed source's address can be used again
+    static FS_FORCEINLINE void BeginGen()
+    {
+        GenCallCount()++;
+    }
+
+    static FS_FORCEINLINE std::uint32_t& GenCallCount()
+    {
+        thread_local static std::uint32_t Count = 0;
+        return Count;
     }
 
     FastNoise::OutputMinMax GenUniformGrid2D( float* noiseOut, float xOffset, float yOffset, int xCount, int yCount, float xStepSize, float yStepSize, int seed ) const final
@@ -261,16 +301,19 @@ public:
 
     float GenSingle2D( float x, float y, int seed ) const final
     {
+        BeginGen();
         return FS::Extract0( Gen( int32v( seed ), float32v( x ), float32v( y ) ) );
     }
 
     float GenSingle3D( float x, float y, float z, int seed ) const final
     {
+        BeginGen();
         return FS::Extract0( Gen( int32v( seed ), float32v( x ), float32v( y ), float32v( z ) ) );
     }
 
     float GenSingle4D( float x, float y, float z, float w, int seed ) const final
     {
+        BeginGen();
         return FS::Extract0( Gen( int32v( seed ), float32v( x ), float32v( y ), float32v( z ), float32v( w ) ) );
     }
 
@@ -289,6 +332,7 @@ public:
         {
             return {};
         }
+        BeginGen();
 
         int32v xSizeV( xSize );
         int32v xMax = xSizeV + int32v( -1 );
@@ -422,6 +466,7 @@ private:
         {
             return {};
         }
+        BeginGen();
         if( IsGridRowsSize( count ) )
         {
             return GenUniformGridRows( noiseOut, count, offset, stepSize, seed );
@@ -647,6 +692,7 @@ private:
         {
             return {};
         }
+        BeginGen();
 
         float32v min( kInfinity );
         float32v max( -kInfinity );

@@ -26,6 +26,12 @@ class FastSIMD::DispatchClass<DomainOffset, SIMD> final : public virtual DomainO
     template<size_t... I, typename... P>
     FS_FORCEINLINE float32v GenT( std::index_sequence<I...>, int32v seed, P... pos ) const
     {
+        // Constant offsets have their own path, see CombineSourceValues
+        if( ( !mOffset[I].simdGeneratorPtr && ... ) )
+        {
+            return this->GetSourceValue( mSource, seed, ( pos + float32v( mOffset[I].constant ) )... );
+        }
+
         // Braced init evaluates left to right; expanding into the call is right to left on the MS ABI, which changes fast-math output
         float32v offsetPos[] = { ( pos + this->GetSourceValue( mOffset[I], seed, pos... ) )... };
 
@@ -85,22 +91,20 @@ class FastSIMD::DispatchClass<Remap, SIMD> final : public virtual Remap, public 
     template<typename... P>
     FS_FORCEINLINE float32v GenT( int32v seed, P... pos ) const
     {
-        float32v source = this->GetSourceValue( mSource, seed, pos... );
-
-        float32v fromMin = this->GetSourceValue( mFromMin, seed, pos... );
-        float32v fromMax = this->GetSourceValue( mFromMax, seed, pos... );
-        float32v toMin = this->GetSourceValue( mToMin, seed, pos... );
-        float32v toMax = this->GetSourceValue( mToMax, seed, pos... );
-
-        float32v result = toMin + ( ( source - fromMin ) / ( fromMax - fromMin ) * ( toMax - toMin ) );
-
-        if( mClampOutput == Boolean::True )
+        auto op = [this]( float32v source, float32v fromMin, float32v fromMax, float32v toMin, float32v toMax )
         {
-            result = FS::Max( result, toMin );
-            result = FS::Min( result, toMax );
-        }
+            float32v result = toMin + ( ( source - fromMin ) / ( fromMax - fromMin ) * ( toMax - toMin ) );
 
-        return result;
+            if( mClampOutput == Boolean::True )
+            {
+                result = FS::Max( result, toMin );
+                result = FS::Min( result, toMax );
+            }
+
+            return result;
+        };
+
+        return this->CombineSourceValues( std::tie( mSource, mFromMin, mFromMax, mToMin, mToMax ), op, seed, pos... );
     }
 };
 
@@ -139,50 +143,47 @@ class FastSIMD::DispatchClass<Terrace, SIMD> final : public virtual Terrace, pub
     template<typename... P>
     FS_FORCEINLINE float32v GenT( int32v seed, P... pos ) const
     {
-        float32v source = this->GetSourceValue( mSource, seed, pos... );
-
-        source *= float32v( mStepCount );
-        float32v rounded = FS::Round( source );
-
-        if( mSmoothness.simdGeneratorPtr )
+        auto op = [this]( float32v source, auto smoothness )
         {
-            // Dynamic smoothness from generator
-            float32v smoothness = this->GetSourceValue( mSmoothness, seed, pos... );
-            mask32v smoothnessMask = smoothness != float32v( 0.0f );
+            source *= float32v( mStepCount );
+            float32v rounded = FS::Round( source );
 
-            if( FS::AnyMask( smoothnessMask ) )
+            if constexpr( std::is_same_v<decltype( smoothness ), float> )
             {
-                float32v diff = rounded - source;
-                mask32v diffSign = diff < float32v( 0 );
-
-                diff = FS::Abs( diff );
-                diff = float32v( 0.5f ) - diff;
-
-                float32v smoothnessRecip = float32v( 1.0f ) + FS::Reciprocal( smoothness );
-                diff *= smoothnessRecip;
-                diff = FS::Min( diff, float32v( 0.5f ) );
-                diff = FS::Select( diffSign, float32v( 0.5f ) - diff, diff - float32v( 0.5f ) );
-
-                rounded = FS::Select( smoothnessMask, rounded + diff, rounded );
+                if( smoothness != 0.0f )
+                {
+                    rounded = Smooth( source, rounded, float32v( mSmoothnessRecip ) );
+                }
             }
-        }
-        else if( mSmoothness.constant != 0.0f )
-        {
-            // Constant smoothness, use precomputed reciprocal
-            float32v diff = rounded - source;
-            mask32v diffSign = diff < float32v( 0 );
+            else
+            {
+                mask32v smoothnessMask = smoothness != float32v( 0.0f );
 
-            diff = FS::Abs( diff );
-            diff = float32v( 0.5f ) - diff;
+                if( FS::AnyMask( smoothnessMask ) )
+                {
+                    rounded = FS::Select( smoothnessMask, Smooth( source, rounded, float32v( 1.0f ) + FS::Reciprocal( smoothness ) ), rounded );
+                }
+            }
 
-            diff *= float32v( mSmoothnessRecip );
-            diff = FS::Min( diff, float32v( 0.5f ) );
-            diff = FS::Select( diffSign, float32v( 0.5f ) - diff, diff - float32v( 0.5f ) );
+            return rounded * float32v( mStepCountRecip );
+        };
 
-            rounded += diff;
-        }
+        return this->CombineSourceValues( std::tie( mSource, mSmoothness ), op, seed, pos... );
+    }
 
-        return rounded * float32v( mStepCountRecip );
+    static FS_FORCEINLINE float32v Smooth( float32v source, float32v rounded, float32v smoothnessRecip )
+    {
+        float32v diff = rounded - source;
+        mask32v diffSign = diff < float32v( 0 );
+
+        diff = FS::Abs( diff );
+        diff = float32v( 0.5f ) - diff;
+
+        diff *= smoothnessRecip;
+        diff = FS::Min( diff, float32v( 0.5f ) );
+        diff = FS::Select( diffSign, float32v( 0.5f ) - diff, diff - float32v( 0.5f ) );
+
+        return rounded + diff;
     }
 };
 
@@ -290,40 +291,67 @@ class FastSIMD::DispatchClass<GeneratorCache, SIMD> final : public virtual Gener
     template<typename... P>
     FS_FORCEINLINE float32v GenT( int32v seed, P... pos ) const
     {
-        thread_local static const void* CachedGenerator = nullptr;
-        thread_local static std::int32_t CachedSeed[int32v::ElementCount];
-        thread_local static float CachedPos[sizeof...(P)][int32v::ElementCount];
-        thread_local static float CachedValue[int32v::ElementCount];
-        // TLS is not always aligned (compiler bug), need to avoid using SIMD types
-        
+        static constexpr size_t kEntryCount = 4;
+
+        // What a source was last evaluated at. One entry per source, so that caches used in turn don't evict each other
+        struct alignas( 64 ) Entry
+        {
+            float value[int32v::ElementCount];
+            std::int32_t seed[int32v::ElementCount];
+            float pos[sizeof...( P )][int32v::ElementCount];
+            const void* generator;
+            std::uint32_t call; // See BeginGen
+        };
+
+        // TLS is not always aligned (compiler bug). Aligned by hand, a vector across two cache lines is slow to load right after it was stored
+        thread_local static char EntryStorage[( kEntryCount + 1 ) * sizeof( Entry )];
+        thread_local static std::uint32_t NextEntry;
+        Entry* entries = reinterpret_cast<Entry*>( ( reinterpret_cast<uintptr_t>( EntryStorage ) + alignof( Entry ) - 1 ) & ~uintptr_t( alignof( Entry ) - 1 ) );
+
+        const void* source = mSource.simdGeneratorPtr;
         const float32v arrayPos[] = { pos... };
 
-        bool isSame = (CachedGenerator == mSource.simdGeneratorPtr);
-        isSame &= !FS::AnyMask( seed != FS::Load<int32v>( CachedSeed ) );
+        Entry* entry = std::find_if( entries, entries + kEntryCount, [source]( const Entry& e ) { return e.generator == source; } );
+
+        if( entry == entries + kEntryCount )
+        {
+            entry = entries + NextEntry++ % kEntryCount;
+        }
+        else
+        {
+            bool isSame = entry->call == this->GenCallCount();
+            isSame &= !FS::AnyMask( seed != FS::Load<int32v>( entry->seed ) );
+
+            for( size_t i = 0; i < sizeof...( P ); i++ )
+            {
+                isSame &= !FS::AnyMask( arrayPos[i] != FS::Load<float32v>( entry->pos[i] ) );
+            }
+
+            if( isSame )
+            {
+                return FS::Load<float32v>( entry->value );
+            }
+        }
+
+        // Stored before the source call, so that the seed and positions don't need preserving across it
+        entry->generator = source;
+        entry->call = this->GenCallCount();
+        FS::Store( entry->seed, seed );
 
         for( size_t i = 0; i < sizeof...( P ); i++ )
         {
-            isSame &= !FS::AnyMask( arrayPos[i] != FS::Load<float32v>( CachedPos[i] ) );
+            FS::Store( entry->pos[i], arrayPos[i] );
         }
 
-        if( !isSame )
+        float32v value = this->GetSourceValue( mSource, seed, pos... );
+
+        // A cache nested in the source may have taken the entry
+        if( entry->generator == source )
         {
-            CachedGenerator = mSource.simdGeneratorPtr;
-
-            float32v value = this->GetSourceValue( mSource, seed, pos... );
-
-            FS::Store( CachedValue, value );
-            FS::Store( CachedSeed, seed );
-
-            for( size_t i = 0; i < sizeof...(P); i++ )
-            {
-                FS::Store( CachedPos[i], arrayPos[i] );
-            }
-
-            return value;
+            FS::Store( entry->value, value );
         }
 
-        return FS::Load<float32v>( CachedValue );
+        return value;
     }
 };
 
