@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <climits>
 
 namespace FastNoise
@@ -30,6 +31,94 @@ namespace FastNoise
     static constexpr float kSkew2f = kSkew2;
     static constexpr float kSkew4f = kSkew4;
 
+    // Equivalent to FS::Convert<int32_t>( floored ), on AVX512 the conversion rounds down directly so it doesn't have to wait on the floor
+    template<typename F>
+    FS_FORCEINLINE static auto FloorToInt( F value, F floored )
+    {
+        using I = decltype( FS::Convert<std::int32_t>( floored ) );
+
+        if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
+        {
+            return FS::NativeExec<I>( []( auto a ) { return _mm512_cvt_roundps_epi32( a, 0x09 ); }, value ); // _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC
+        }
+        else
+        {
+            return FS::Convert<std::int32_t>( floored );
+        }
+    }
+
+    // The hash and interpolation helpers are templated on the register type so they also work on the native
+    // halves of float32v (.v0/.v1), for generators that evaluate each half separately to reduce register pressure
+
+    template<typename I>
+    FS_FORCEINLINE static I HashPrimes( I key )
+    {
+        key *= I( HashMultiplier::A );
+
+        return ( key >> 15 ) ^ key;
+    }
+
+    template<typename I, typename... P>
+    FS_FORCEINLINE static I HashPrimes( I seed, P... primedPos )
+    {
+        return HashPrimes( seed ^ ( primedPos ^ ... ) );
+    }
+
+    template<typename I, typename... P>
+    FS_FORCEINLINE static I HashPrimesHB( I seed, P... primedPos )
+    {
+        I hash = seed;
+        hash ^= ( primedPos ^ ... );
+
+        hash *= I( HashMultiplier::A );
+        return hash;
+    }
+
+    template<typename I, typename... P>
+    FS_FORCEINLINE static auto GetValueCoord( I seed, P... primedPos )
+    {
+        I hash = seed;
+        hash ^= (primedPos ^ ...);
+
+        if constexpr( ( I::FeatureFlags & FastSIMD::FeatureFlag::x86 ) && !( I::FeatureFlags & FastSIMD::FeatureFlag::SSE41 ) )
+        {
+            // SSE2 has no 32 bit multiply, each one is emulated with pmuludq on the even and odd lanes plus a repack.
+            // pmuludq only reads the low half of each 64 bit lane, so both multiplies can run before a single repack
+            hash = FS::NativeExec<I>( []( auto h, auto a )
+            {
+                auto hOdd = _mm_srli_epi64( h, 32 );
+                auto even = _mm_mul_epu32( _mm_mul_epu32( h, h ), a );
+                auto odd = _mm_mul_epu32( _mm_mul_epu32( hOdd, hOdd ), a );
+
+                // [ e0, e2, o1, o3 ] -> [ e0, o1, e2, o3 ]
+                return _mm_shuffle_epi32( _mm_castps_si128( _mm_shuffle_ps( _mm_castsi128_ps( even ), _mm_castsi128_ps( odd ), 0x88 ) ), 0xD8 );
+            }, hash, I( HashMultiplier::A ) );
+        }
+        else
+        {
+            hash *= hash * I( HashMultiplier::A );
+        }
+        return FS::Convert<float>( hash );
+    }
+
+    template<typename F>
+    FS_FORCEINLINE static F Lerp( F a, F b, F t )
+    {
+        return FS::FMulAdd( t, b - a, a );
+    }
+
+    template<typename F>
+    FS_FORCEINLINE static F InterpHermite( F t )
+    {
+        return t * t * FS::FNMulAdd( t, F( 2 ), F( 3 ) );
+    }
+
+    template<typename F>
+    FS_FORCEINLINE static F InterpQuintic( F t )
+    {
+        return t * t * t * FS::FMulAdd( t, FS::FMulAdd( t, F( 6 ), F( -15 ) ), F( 10 ) );
+    }
+
     // x + y + z of scaled positions for the 3D skew. MSVC 19.5x (VS 2026) /fp:fast miscompiles k * ( x * f + y * f + z * f ) on
     // 2x wide registers: it factors f out of the sum but leaves it on z. Summing y + z first avoids it
     template<typename F>
@@ -40,52 +129,6 @@ namespace FastNoise
 #else
         return x + y + z;
 #endif
-    }
-
-    template<typename... P>
-    FS_FORCEINLINE static int32v HashPrimes( int32v seed, P... primedPos )
-    {
-        int32v hash = seed;
-        hash ^= ( primedPos ^ ... );
-
-        hash *= int32v( HashMultiplier::A );
-
-        return ( hash >> 15 ) ^ hash;
-    }
-
-    template<typename... P>
-    FS_FORCEINLINE static int32v HashPrimesHB( int32v seed, P... primedPos )
-    {
-        int32v hash = seed;
-        hash ^= ( primedPos ^ ... );
-        
-        hash *= int32v( HashMultiplier::A );
-        return hash;
-    }
-
-    template<typename... P>
-    FS_FORCEINLINE static float32v GetValueCoord( int32v seed, P... primedPos )
-    {
-        int32v hash = seed;
-        hash ^= (primedPos ^ ...);
-
-        hash *= hash * int32v( HashMultiplier::A );
-        return FS::Convert<float>( hash );
-    }
-     
-    FS_FORCEINLINE static float32v Lerp( float32v a, float32v b, float32v t )
-    {
-        return FS::FMulAdd( t, b - a, a );
-    }
-    
-    FS_FORCEINLINE static float32v InterpHermite( float32v t )
-    {
-        return t * t * FS::FNMulAdd( t, float32v( 2 ), float32v( 3 ));
-    }
-     
-    FS_FORCEINLINE static float32v InterpQuintic( float32v t )
-    {
-        return t * t * t * FS::FMulAdd( t, FS::FMulAdd( t, float32v( 6 ), float32v( -15 )), float32v( 10 ) );
     }
 
     FS_FORCEINLINE static float32v FastLengthSqrt( float32v sqrDist )

@@ -66,9 +66,9 @@ if(NOT FASTNOISE2_STRICT_FP)
     set(FASTSIMD_RELAXED RELAXED)
 endif()
 
-# 32 bit code only has 8 vector registers. MSVC 19.5x spends half an hour or more on the AVX512 functions then, use AVX2 instead
+# 32 bit code only has 8 vector registers. MSVC 19.5x spends half an hour or more on the AVX2 and AVX512 functions then
 if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC" AND CMAKE_SIZEOF_VOID_P EQUAL 4)
-    set(FASTNOISE_FEATURE_SETS FEATURE_SETS SSE2 SSE41 AVX2)
+    set(FASTNOISE_FEATURE_SETS FEATURE_SETS SSE2 SSE41)
 endif()
 
 fastsimd_create_dispatch_library(FastSIMD_FastNoise ${FASTSIMD_RELAXED} SOURCES "FastNoise/FastSIMD_Build.inl" ${FASTNOISE_FEATURE_SETS})
