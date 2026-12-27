@@ -61,9 +61,13 @@ class FastSIMD::DispatchClass<Divide, SIMD> final : public virtual Divide, publi
     template<typename... P> 
     FS_FORCEINLINE float32v GenT( int32v seed, P... pos ) const
     {
-        // Not CombineSourceValues, and the RHS after the LHS call: clang compiles a constant RHS that is read before that call to
-        // lhs * ( 1 / RHS ), which changes the output
         float32v lhs = this->GetSourceValue( mLHS, seed, pos... );
+
+        // One scalar division instead of a vector one, which compilers can turn into an approximation that is NaN for a RHS of 0
+        if( !mRHS.simdGeneratorPtr )
+        {
+            return lhs * float32v( 1 / mRHS.constant );
+        }
 
         return lhs / this->GetSourceValue( mRHS, seed, pos... );
     }
@@ -77,7 +81,7 @@ class FastSIMD::DispatchClass<Modulus, SIMD> final : public virtual Modulus, pub
     template<typename... P>
     FS_FORCEINLINE float32v GenT( int32v seed, P... pos ) const
     {
-        // Not CombineSourceValues, for the same reason as Divide
+        // Not CombineSourceValues: clang compiles a constant RHS that is read before the LHS call to other code, which changes the output
         float32v a = this->GetSourceValue( mLHS, seed, pos... );
         float32v b = this->GetSourceValue( mRHS, seed, pos... );
 
