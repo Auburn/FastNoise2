@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include <utility>
 
 #include "Gradient.inl"
@@ -85,7 +86,7 @@ namespace FastNoise
 
         constexpr double kNearDistanceSquared = N / ( N + 1.0 ), kFarDistanceSquared = 2 * ( N - 1 ) / ( N + 1.0 );
         F falloff( kNearDistanceSquared ); // The falloff reaches 0 at the near neighbours
-        ( ( falloff = FS::FNMulAdd( star.d[AXIS], star.d[AXIS], falloff ) ), ... );
+        ( ( falloff = Fused::FNMulAdd( star.d[AXIS], star.d[AXIS], falloff ) ), ... );
         star.falloff = falloff * F( 0.5f );
         star.falloffNear = star.falloff - F( kNearDistanceSquared * 0.5 );
         star.falloffFar = star.falloff - F( kFarDistanceSquared * 0.5 );
@@ -117,12 +118,14 @@ namespace FastNoise
             F( kFixedOffset ) * star.dSum + SumAxes<AXES>( star.d ) :
             F( kMovedOffset ) * star.dSum - SumAxes<kFixedAxes>( star.d );
 
-        // Near neighbours move one or all axes. The others are rarely in range, skip them if they aren't for any point
+        // Near neighbours move one or all axes. The others are rarely in range, skip them if they aren't for any point. Not for the 3D
+        // noise on ARM: they are cheap there, the checks made fractals and random positions 2% slower on an Apple M1 Pro
         constexpr bool kNear = kMoved == 1 || kMoved == N;
+        constexpr bool kCheap = N == 3 && ( F::FeatureFlags & FastSIMD::FeatureFlag::ARM ) && std::is_same_v<decltype( sum.value ), F>;
         F sign = signValue & FS::Cast<float>( I( 1 << 31 ) );
         F falloff = FS::Max( ( kNear ? star.falloffNear : star.falloffFar ) + ( dotOffset ^ sign ), F( 0 ) );
 
-        if( kNear || FS::AnyMask( falloff != F( 0 ) ) )
+        if( kNear || kCheap || FS::AnyMask( falloff != F( 0 ) ) )
         {
             I step( 0 );
             ( ( step ^= AXES >> AXIS & 1 ? FS::SelectHighBit( signValue, star.stepBackward[AXIS], star.stepForward[AXIS] ) : I( 0 ) ), ... );
@@ -175,19 +178,19 @@ namespace FastNoise
 
         auto forwardXY = dxSkewed + dySkewed > F( 1.0f );
         F boundaryXY = FS::Masked( forwardXY, F( -1.0f ) );
-        auto forwardX = FS::FMulAdd( dxSkewed, F( -2.0f ), dySkewed ) < boundaryXY;
-        auto forwardY = FS::FMulAdd( dySkewed, F( -2.0f ), dxSkewed ) < boundaryXY;
+        auto forwardX = Fused::FMulAdd( dxSkewed, F( -2.0f ), dySkewed ) < boundaryXY;
+        auto forwardY = Fused::FMulAdd( dySkewed, F( -2.0f ), dxSkewed ) < boundaryXY;
 
         F unskewDelta = F( kUnskew ) * ( dxSkewed + dySkewed );
         F dxBase = dxSkewed + unskewDelta;
         F dyBase = dySkewed + unskewDelta;
 
         // Vertex <0, 0>
-        F falloffBase0 = FS::FNMulAdd( dxBase, dxBase, FS::FNMulAdd( dyBase, dyBase, F( kFalloffRadiusSquared ) ) );
+        F falloffBase0 = Fused::FNMulAdd( dxBase, dxBase, Fused::FNMulAdd( dyBase, dyBase, F( kFalloffRadiusSquared ) ) );
         sum( seed ^ xPrimed ^ yPrimed, Pow4( falloffBase0 ), dxBase, dyBase );
 
         // Vertex <1, 1>
-        F falloffBase1 = FS::FMulAdd( unskewDelta, F( -4.0 * ( kRoot3 + 2.0 ) / ( kRoot3 + 3.0 ) ), falloffBase0 - F( kFalloffRadiusSquared ) );
+        F falloffBase1 = Fused::FMulAdd( unskewDelta, F( -4.0 * ( kRoot3 + 2.0 ) / ( kRoot3 + 3.0 ) ), falloffBase0 - F( kFalloffRadiusSquared ) );
         sum( seed ^ ( xPrimed + I( Primes::X ) ) ^ ( yPrimed + I( Primes::Y ) ), Pow4( falloffBase1 ), dxBase - F( 2 * kUnskew + 1 ), dyBase - F( 2 * kUnskew + 1 ) );
 
         F xyDelta = FS::Select( forwardXY, F( kUnskew + 1 ), F( -kUnskew ) );
@@ -201,7 +204,7 @@ namespace FastNoise
                 ^ FS::MaskedAdd( forwardXY, yPrimed, I( Primes::Y ) );
             F dx = dxBase - FS::Select( forwardX, F( 1 + 2 * kUnskew ), F( -1 ) );
             F dy = FS::MaskedSub( forwardX, dyBase, F( 2 * kUnskew ) );
-            F falloff = FS::Max( FS::FNMulAdd( dx, dx, FS::FNMulAdd( dy, dy, F( kFalloffRadiusSquared ) ) ), F( 0 ) );
+            F falloff = FS::Max( Fused::FNMulAdd( dx, dx, Fused::FNMulAdd( dy, dy, F( kFalloffRadiusSquared ) ) ), F( 0 ) );
             sum( key, Pow4( falloff ), dx, dy );
         }
 
@@ -212,7 +215,7 @@ namespace FastNoise
                 ^ FS::InvMaskedSub( forwardXY, FS::MaskedAdd( forwardY, yPrimed, I( (int32_t)( Primes::Y * 2LL ) ) ), I( Primes::Y ) );
             F dx = FS::MaskedSub( forwardY, dxBase, F( 2 * kUnskew ) );
             F dy = dyBase - FS::Select( forwardY, F( 1 + 2 * kUnskew ), F( -1 ) );
-            F falloff = FS::Max( FS::FNMulAdd( dx, dx, FS::FNMulAdd( dy, dy, F( kFalloffRadiusSquared ) ) ), F( 0 ) );
+            F falloff = FS::Max( Fused::FNMulAdd( dx, dx, Fused::FNMulAdd( dy, dy, F( kFalloffRadiusSquared ) ) ), F( 0 ) );
             sum( key, Pow4( falloff ), dx, dy );
         }
         return sum.value;
@@ -341,9 +344,9 @@ namespace FastNoise
         F dx2 = dx0 - F( kUnskew * 2 + 1 );
         F dy2 = dy0 - F( kUnskew * 2 + 1 );
 
-        F falloff0 = FS::FNMulAdd( dx0, dx0, FS::FNMulAdd( dy0, dy0, F( kFalloffRadiusSquared ) ) );
-        F falloff1 = FS::FNMulAdd( dx1, dx1, FS::FNMulAdd( dy1, dy1, F( kFalloffRadiusSquared ) ) );
-        F falloff2 = falloff0 + FS::FMulAdd( unskewDelta, F( -4.0 * ( kRoot3 + 2.0 ) / ( kRoot3 + 3.0 ) ), F( -2.0 / 3.0 ) );
+        F falloff0 = Fused::FNMulAdd( dx0, dx0, Fused::FNMulAdd( dy0, dy0, F( kFalloffRadiusSquared ) ) );
+        F falloff1 = Fused::FNMulAdd( dx1, dx1, Fused::FNMulAdd( dy1, dy1, F( kFalloffRadiusSquared ) ) );
+        F falloff2 = falloff0 + Fused::FMulAdd( unskewDelta, F( -4.0 * ( kRoot3 + 2.0 ) / ( kRoot3 + 3.0 ) ), F( -2.0 / 3.0 ) );
 
         falloff0 = Pow4( FS::Max( falloff0, F( 0 ) ) );
         falloff1 = Pow4( FS::Max( falloff1, F( 0 ) ) );
@@ -401,9 +404,9 @@ namespace FastNoise
         F dy2 = FS::MaskedIncrement( ySmallest, dy0 );
         F dz2 = FS::MaskedIncrement( zSmallest, dz0 );
 
-        F falloff0 = FS::FNMulAdd( dz0, dz0, FS::FNMulAdd( dy0, dy0, FS::FNMulAdd( dx0, dx0, F( kFalloffRadiusSquared ) ) ) );
-        F falloff1 = FS::FNMulAdd( dz1, dz1, FS::FNMulAdd( dy1, dy1, FS::FNMulAdd( dx1, dx1, F( kFalloffRadiusSquared ) ) ) );
-        F falloff2 = FS::FNMulAdd( dz2, dz2, FS::FNMulAdd( dy2, dy2, FS::FNMulAdd( dx2, dx2, F( kFalloffRadiusSquared ) ) ) );
+        F falloff0 = Fused::FNMulAdd( dz0, dz0, Fused::FNMulAdd( dy0, dy0, Fused::FNMulAdd( dx0, dx0, F( kFalloffRadiusSquared ) ) ) );
+        F falloff1 = Fused::FNMulAdd( dz1, dz1, Fused::FNMulAdd( dy1, dy1, Fused::FNMulAdd( dx1, dx1, F( kFalloffRadiusSquared ) ) ) );
+        F falloff2 = Fused::FNMulAdd( dz2, dz2, Fused::FNMulAdd( dy2, dy2, Fused::FNMulAdd( dx2, dx2, F( kFalloffRadiusSquared ) ) ) );
         F falloff3 = falloff0 - ( unskewDelta + F( 3.0 / 4.0 ) );
 
         falloff0 = Pow4( FS::Max( falloff0, F( 0 ) ) );
@@ -428,7 +431,7 @@ namespace FastNoise
         F d[4] = { ( d0[AXIS] - FS::Select( moved[AXIS], F( kFixedOffset + 1 ), F( kFixedOffset ) ) )... };
 
         F falloff( 0.6 );
-        ( ( falloff = FS::FNMulAdd( d[AXIS], d[AXIS], falloff ) ), ... );
+        ( ( falloff = Fused::FNMulAdd( d[AXIS], d[AXIS], falloff ) ), ... );
 
         sum( ( key ^ ... ^ FS::Masked( moved[AXIS], step[AXIS] ) ), Pow4( FS::Max( falloff, F( 0 ) ) ), d[AXIS]... );
     }
@@ -471,8 +474,8 @@ namespace FastNoise
             wPrimed ^ ( wPrimed + I( Primes::W ) )
         };
 
-        F falloff0 = FS::FNMulAdd( dw0, dw0, FS::FNMulAdd( dz0, dz0, FS::FNMulAdd( dy0, dy0, FS::FNMulAdd( dx0, dx0, F( 0.6 ) ) ) ) );
-        F falloff4 = falloff0 + FS::FMulAdd( unskewDelta, F( -4.0 * ( kRoot5 + 3.0 ) / ( kRoot5 + 5.0 ) ), F( -4.0 / 5.0 ) );
+        F falloff0 = Fused::FNMulAdd( dw0, dw0, Fused::FNMulAdd( dz0, dz0, Fused::FNMulAdd( dy0, dy0, Fused::FNMulAdd( dx0, dx0, F( 0.6 ) ) ) ) );
+        F falloff4 = falloff0 + Fused::FMulAdd( unskewDelta, F( -4.0 * ( kRoot5 + 3.0 ) / ( kRoot5 + 5.0 ) ), F( -4.0 / 5.0 ) );
 
         falloff0 = Pow4( FS::Max( falloff0, F( 0 ) ) );
         falloff4 = Pow4( FS::Max( falloff4, F( 0 ) ) );

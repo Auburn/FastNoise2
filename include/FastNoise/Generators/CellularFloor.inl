@@ -131,7 +131,7 @@ namespace FastNoise
             float32v edge = FS::Min( pos - grid.centre[d][0], grid.centre[d][1] - pos );
             minEdge = FS::Min( minEdge, edge );
             edgeSum += edge;
-            edgeSqrSum = FS::FMulAdd( edge, edge, edgeSqrSum );
+            edgeSqrSum = Fused::FMulAdd( edge, edge, edgeSqrSum );
         }
 
         // Lower bound of the metric, from the distance of the centre and the radius around it
@@ -139,12 +139,12 @@ namespace FastNoise
         float32v bound( 0 );
         if( in.Metric() == DistanceMetric::LengthSquared || in.Metric() == DistanceMetric::Hybrid )
         {
-            bound = FS::Sqrt( FS::FMulAdd( minEdge, float32v( 2 ), edgeSqrSum ) ) - radius;
+            bound = FS::Sqrt( Fused::FMulAdd( minEdge, float32v( 2 ), edgeSqrSum ) ) - radius;
             bound *= T::kAbsolute ? FS::Abs( bound ) : bound; // Negative if the radius is larger than the distance of the centre, far from the origin
         }
         if( in.Metric() == DistanceMetric::Manhattan || in.Metric() == DistanceMetric::Hybrid )
         {
-            bound += FS::FNMulAdd( radius, float32v( D == 2 ? kRoot2f : kRoot3f ), edgeSum );
+            bound += Fused::FNMulAdd( radius, float32v( D == 2 ? kRoot2f : kRoot3f ), edgeSum );
         }
         if( in.Metric() == DistanceMetric::MaxAxis )
         {

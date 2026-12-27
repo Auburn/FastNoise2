@@ -10,7 +10,7 @@ namespace FastNoise
         {
             float32v invSqrt = FS::InvSqrt( a );
             float32v s = a * invSqrt;
-            s = FS::FMulAdd( invSqrt * float32v( 0.5f ), FS::FNMulAdd( s, s, a ), s );
+            s = Fused::FMulAdd( invSqrt * float32v( 0.5f ), Fused::FNMulAdd( s, s, a ), s );
 
             return FS::Masked( a >= float32v( FLT_MIN ), s ); // InvSqrt of a denormal is infinite before AVX512
         }
@@ -79,7 +79,7 @@ namespace FastNoise
         {
             float32v term = FS::Abs( d[i] );
             if constexpr( METRIC == DistanceMetric::LengthSquared ) term = d[i] * d[i];
-            if constexpr( METRIC == DistanceMetric::Hybrid ) term = FS::FMulAdd( d[i], d[i], term );
+            if constexpr( METRIC == DistanceMetric::Hybrid ) term = Fused::FMulAdd( d[i], d[i], term );
             if constexpr( IsMinkowski( METRIC ) ) term = MinkowskiPow( METRIC, term, minkowskiP );
 
             if( i == 0 ) sum = term;

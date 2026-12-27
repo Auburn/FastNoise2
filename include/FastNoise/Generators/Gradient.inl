@@ -13,6 +13,21 @@ namespace FastNoise
         }
     };
 
+    // AArch64 tables of gradient components that are 0 or +-1. They hold the top byte of twice the component, the other bytes of 0.0f and
+    // +-2.0f are 0
+    template<typename... T>
+    static constexpr std::array<std::uint8_t, sizeof...( T )> DoubledComponents( T... component )
+    {
+        return { (std::uint8_t)( component == 0 ? 0 : component > 0 ? 0x40 : 0xC0 )... };
+    }
+
+    // table[index % N], as float
+    template<typename F, typename I, size_t N>
+    FS_FORCEINLINE static F LookUpDoubled( const std::array<std::uint8_t, N>& table, I index )
+    {
+        return FS::Cast<float>( LookUpBytes<N>( table.data(), ( ( index & I( N - 1 ) ) << 24 ) | I( 0x00FFFFFF ) ) );
+    }
+
     template<typename F, typename I>
     FS_FORCEINLINE static F GetGradientDotPerlin( I hash, F fX, F fY, F fZ )
     {
@@ -23,6 +38,17 @@ namespace FastNoise
             F gZ = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hash, FS::Constant<float>( 0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1 ) );
 
             return FS::FMulAdd( gX, fX, FS::FMulAdd( fY, gY, fZ * gZ ));
+        }
+        else if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AARCH64 )
+        {
+            static constexpr auto kX = DoubledComponents( 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0 );
+            static constexpr auto kY = DoubledComponents( 1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1 );
+            static constexpr auto kZ = DoubledComponents( 0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1 );
+            F gX = LookUpDoubled<F>( kX, hash );
+            F gY = LookUpDoubled<F>( kY, hash );
+            F gZ = LookUpDoubled<F>( kZ, hash );
+
+            return Fused::FMulAdd( gX, fX, Fused::FMulAdd( fY, gY, fZ * gZ ) ) * F( 0.5f );
         }
         else
         {
@@ -77,12 +103,14 @@ namespace FastNoise
 
             return FS::FMulAdd( gX, fX, fY * gY );
         }
-        else if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX2 )
+        else if constexpr( F::FeatureFlags & ( FastSIMD::FeatureFlag::AVX2 | FastSIMD::FeatureFlag::AARCH64 ) )
         {
-            F gX = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( 1 + kRoot2f, -1 - kRoot2f, 1 + kRoot2f, -1 - kRoot2f, 1, -1, 1, -1 ), hash );
-            F gY = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm256_permutevar8x32_ps ), FS::Constant<float>( 1, 1, -1, -1, 1 + kRoot2f, 1 + kRoot2f, -1 - kRoot2f, -1 - kRoot2f ), hash );
+            static constexpr float kX[] = { 1 + kRoot2f, -1 - kRoot2f, 1 + kRoot2f, -1 - kRoot2f, 1, -1, 1, -1 };
+            static constexpr float kY[] = { 1, 1, -1, -1, 1 + kRoot2f, 1 + kRoot2f, -1 - kRoot2f, -1 - kRoot2f };
+            F gX = LookUp<F>( kX, hash );
+            F gY = LookUp<F>( kY, hash );
 
-            return FS::FMulAdd( gX, fX, fY * gY );
+            return Fused::FMulAdd( gX, fX, fY * gY );
         }
         else
         {
@@ -111,6 +139,19 @@ namespace FastNoise
             F gW = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hashShifted, FS::Constant<float>( 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 0, 0, 0, 0 ) );
 
             return FS::FMulAdd( gX, fX, FS::FMulAdd( fY, gY, FS::FMulAdd( fZ, gZ, fW * gW ) ));
+        }
+        else if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AARCH64 )
+        {
+            static constexpr auto kX = DoubledComponents( 0, 0, 0, 0, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1 );
+            static constexpr auto kY = DoubledComponents( 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1 );
+            static constexpr auto kZ = DoubledComponents( 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -1 );
+            static constexpr auto kW = DoubledComponents( 1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0 );
+            F gX = LookUpDoubled<F>( kX, hash );
+            F gY = LookUpDoubled<F>( kY, hash );
+            F gZ = LookUpDoubled<F>( kZ, hash );
+            F gW = LookUpDoubled<F>( kW, hash );
+
+            return Fused::FMulAdd( gX, fX, Fused::FMulAdd( fY, gY, Fused::FMulAdd( fZ, gZ, fW * gW ) ) ) * F( 0.5f );
         }
         else
         {

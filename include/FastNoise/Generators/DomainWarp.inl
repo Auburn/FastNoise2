@@ -20,8 +20,8 @@ class FastSIMD::DispatchClass<DomainWarp, SIMD> : public virtual DomainWarp, pub
         float32v strength( 0 );
         for( size_t i = 0; i < sizeof...( P ); i++ )
         {
-            out[i] = FS::FMulAdd( warpVector[i], warpAmp * float32v( self.mAxisScale[i] ), out[i] );
-            strength = FS::FMulAdd( warpVector[i], warpVector[i], strength );
+            out[i] = Fused::FMulAdd( warpVector[i], warpAmp * float32v( self.mAxisScale[i] ), out[i] );
+            strength = Fused::FMulAdd( warpVector[i], warpVector[i], strength );
         }
         return DispatchClass<Generator, SIMD>::ToGenResult( strength );
     }
@@ -134,7 +134,7 @@ namespace FastNoise
         template<typename F, size_t D, size_t... AXIS>
         FS_FORCEINLINE static std::array<F, D> Normalise( const std::array<F, D>& vector, std::index_sequence<AXIS...> )
         {
-            return { FS::FMulSub( vector[AXIS], F( 2.0f / kMax<D> ), F( 1 ) )... };
+            return { Fused::FMulSub( vector[AXIS], F( 2.0f / kMax<D> ), F( 1 ) )... };
         }
     };
 }

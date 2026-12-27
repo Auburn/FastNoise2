@@ -54,7 +54,7 @@ namespace FastNoise
         F lengthSqr = direction[0] * direction[0];
         for( int d = 1; d < D; d++ )
         {
-            lengthSqr = FS::FMulAdd( direction[d], direction[d], lengthSqr );
+            lengthSqr = Fused::FMulAdd( direction[d], direction[d], lengthSqr );
         }
         return FS::InvSqrt( lengthSqr );
     }
@@ -232,7 +232,7 @@ namespace FastNoise
         float32v scale = in.jitter * invLength;
         for( int d = 0; d < D; d++ )
         {
-            point.pos[d] = FS::FMulAdd( direction[d], scale, grid.centre[d][cell[d]] );
+            point.pos[d] = Fused::FMulAdd( direction[d], scale, grid.centre[d][cell[d]] );
         }
         return point;
     }
@@ -265,6 +265,7 @@ namespace FastNoise
         float32v distance = V::Distance( in.Metric(), in.minkowskiP, delta );
         if( in.HasSizeJitter() )
         {
+            // Not Fused, that measured slower
             distance *= FS::FMulAdd( in.sizeJitter, CellSizeJitter<D>( point.hash ), float32v( 1 ) );
         }
         nearest.Visit( distance, point.hash, point.pos, in.Last() );
@@ -325,12 +326,12 @@ namespace FastNoise
     template<typename T, typename V, int D>
     FS_FORCEINLINE static float32v MaxPointRadius( const CellQuery<V, D>& in )
     {
-        float32v radius = FS::FMulAdd( FS::Abs( in.jitter ), float32v( 1 + 1.f / 512 ), float32v( 1.f / ( 1 << 20 ) ) );
+        float32v radius = Fused::FMulAdd( FS::Abs( in.jitter ), float32v( 1 + 1.f / 512 ), float32v( 1.f / ( 1 << 20 ) ) );
         if constexpr( T::kAbsolute )
         {
             for( int d = 0; d < D; d++ )
             {
-                radius = FS::FMulAdd( FS::Abs( in.pos[d] ), float32v( 1.f / ( 1 << 21 ) ), radius );
+                radius = Fused::FMulAdd( FS::Abs( in.pos[d] ), float32v( 1.f / ( 1 << 21 ) ), radius );
             }
         }
         return radius;
@@ -338,7 +339,9 @@ namespace FastNoise
 
     FS_FORCEINLINE static bool AllLanes( mask32v m )
     {
-        return FS::BitMask( m ) == (FS::BitStorage<mask32v::ElementCount>)( ~0ull >> ( 64 - mask32v::ElementCount ) );
+        // ARM has no movemask, BitMask() takes several instructions there
+        if constexpr( mask32v::FeatureFlags & FastSIMD::FeatureFlag::ARM ) return !FS::AnyMask( ~m );
+        else return FS::BitMask( m ) == (FS::BitStorage<mask32v::ElementCount>)( ~0ull >> ( 64 - mask32v::ElementCount ) );
     }
 
     // All lanes are within 1 of lane 0 on every axis. One axis at a time: unrelated positions already differ on the first

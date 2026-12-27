@@ -11,11 +11,12 @@ namespace FastNoise
     // lattice. Noises evaluate that block once per vector and let each lane look its own values up. The helpers here check if a vector
     // has such a block and do the lookup
 
-    // First or second native register of a, both are a itself if it is one
+    // First or second half of a, both are a itself if that is one register: a native one, on AArch64 a whole int32v or float32v because
+    // its table lookups read two native registers
     template<int HALF = 0, typename T>
     FS_FORCEINLINE static const auto& LatticeBlockNative( const T& a )
     {
-        if constexpr( FS::IsNativeV<T> ) return a;
+        if constexpr( FS::IsNativeV<T> || ( T::FeatureFlags & FastSIMD::FeatureFlag::AARCH64 ) ) return a;
         else if constexpr( HALF == 0 ) return a.v0;
         else return a.v1;
     }
@@ -54,7 +55,7 @@ namespace FastNoise
         return !FS::AnyMask( ( ( range & N( ~3 ) ) | LatticeBlockDiff( seed ) | ( LatticeBlockDiff( pos ) | ... ) ) != N( 0 ) );
     }
 
-    // Per lane lookup in a native register, index = lane of the table. Needs SSE4.1
+    // Per lane lookup in a LatticeBlockNative() register, index = lane of the table. Needs SSE4.1 or AArch64
     template<typename F, typename T, typename I>
     FS_FORCEINLINE static F LatticeBlockPermute( const T& table, const I& index )
     {
@@ -69,7 +70,19 @@ namespace FastNoise
         else
         {
             I bytes = index * I( 0x04040404 ) + I( 0x03020100 );
-            return FS::NativeExec<F>( []( auto t, auto i ) { return _mm_castsi128_ps( _mm_shuffle_epi8( _mm_castps_si128( t ), i ) ); }, table, bytes );
+            if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AARCH64 )
+            {
+                return FS::NativeExec<F>( []( auto t0, auto t1, auto i )
+                {
+                    auto b = vreinterpretq_u8_s32( i );
+                    decltype( vuzpq_u8( b, b ) ) t = { { vreinterpretq_u8_f32( t0 ), vreinterpretq_u8_f32( t1 ) } }; // A uint8x16x2_t, x86 compilers don't know that name
+                    return vreinterpretq_f32_u8( vqtbl2q_u8( t, b ) );
+                }, table.v0, table.v1, bytes );
+            }
+            else
+            {
+                return FS::NativeExec<F>( []( auto t, auto i ) { return _mm_castsi128_ps( _mm_shuffle_epi8( _mm_castps_si128( t ), i ) ); }, table, bytes );
+            }
         }
     }
 
@@ -155,7 +168,7 @@ namespace FastNoise
         {
             I index = xOffset + I( ( ( c & 1 ) + ( c >> 1 ) * 4 ) % kLanes );
 
-            if constexpr( NOISE::kUsesOffset ) return FS::FMulAdd( Lookup( slopeX, index ), offsetX[c & 1], Lookup( rest, index ) );
+            if constexpr( NOISE::kUsesOffset ) return Fused::FMulAdd( Lookup( slopeX, index ), offsetX[c & 1], Lookup( rest, index ) );
             else return Lookup( rest, index );
         }
 
