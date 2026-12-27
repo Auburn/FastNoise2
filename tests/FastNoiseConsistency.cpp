@@ -459,6 +459,35 @@ int main( int argc, char** argv )
         }
     }
 
+    // The octaves of a warp fractal are weighted by the length of the warp vector, whatever the amplitude scaling: amplitude 80 and 10 * scaling 8 are the same warp
+    for( const Metadata* metadata : Metadata::GetAll() )
+    {
+        if( metadata->groups.size() && metadata->groups[0] == std::string( "Domain Warp" ) )
+        {
+            auto warpFractal = [=]( float amplitude, float scaling ) -> NodeFn {
+                return [=]( FeatureSet f ) {
+                    SmartNode<> node = metadata->CreateNode( f );
+                    auto* warp = dynamic_cast<FastNoise::DomainWarp*>( node.get() );
+                    warp->SetSource( leaf( f ) );
+                    warp->SetWarpAmplitude( amplitude );
+                    warp->SetAmplitudeScaling<FastNoise::Dim::X>( scaling );
+                    warp->SetAmplitudeScaling<FastNoise::Dim::Y>( scaling );
+                    warp->SetAmplitudeScaling<FastNoise::Dim::Z>( scaling );
+                    warp->SetAmplitudeScaling<FastNoise::Dim::W>( scaling );
+                    auto fractal = FastNoise::New<FastNoise::DomainWarpFractalProgressive>( f );
+                    fractal->SetSource( FastNoise::SmartNode<FastNoise::DomainWarp>::DynamicCast( node ) );
+                    fractal->SetOctaveCount( 3 );
+                    fractal->SetWeightedStrength( 0.5f );
+                    return SmartNode<>( fractal );
+                };
+            };
+            if( dynamic_cast<FastNoise::DomainWarp*>( metadata->CreateNode().get() ) )
+            {
+                same( std::string( metadata->name ) + " amplitude scaling in a weighted fractal", warpFractal( 80, 1 ), warpFractal( 10, 8 ) );
+            }
+        }
+    }
+
     // Nothing to generate: no output is written, the range is empty and the call returns
     for( FeatureSet level : levels )
     {
