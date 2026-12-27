@@ -1,5 +1,5 @@
 #include "Perlin.h"
-#include "Utils.inl"
+#include "Gradient.inl"
 
 template<FastSIMD::FeatureSet SIMD>
 class FastSIMD::DispatchClass<Perlin, SIMD> final : public virtual Perlin, public DispatchClass<VariableRange<Seeded<ScalableGenerator>>, SIMD>
