@@ -9,17 +9,21 @@ namespace FastNoise
     class Cellular : public virtual PARENT
     {
     public:
-        void SetDistanceFunction( DistanceFunction value ) { mDistanceFunction = value; }
+        void SetDistanceFunction( DistanceFunction value ) { mDistanceFunction = value; OnSettingChanged(); }
 
-        void SetMinkowskiP( SmartNodeArg<> gen ) { this->SetSourceMemberVariable( mMinkowskiP, gen ); }
-        void SetMinkowskiP( float value ) { mMinkowskiP = value; }
+        void SetMinkowskiP( SmartNodeArg<> gen ) { this->SetSourceMemberVariable( mMinkowskiP, gen ); OnSettingChanged(); }
+        void SetMinkowskiP( float value ) { mMinkowskiP = value; OnSettingChanged(); }
 
-        void SetGridJitter( SmartNodeArg<> gen ) { this->SetSourceMemberVariable( mGridJitter, gen ); }
-        void SetGridJitter( float value ) { mGridJitter = value; }
+        void SetGridJitter( SmartNodeArg<> gen ) { this->SetSourceMemberVariable( mGridJitter, gen ); OnSettingChanged(); }
+        void SetGridJitter( float value ) { mGridJitter = value; OnSettingChanged(); }
 
-        void SetSizeJitter( SmartNodeArg<> gen ) { this->SetSourceMemberVariable( mSizeJitter, gen ); }
-        void SetSizeJitter( float value ) { mSizeJitter = value; }
+        void SetSizeJitter( SmartNodeArg<> gen ) { this->SetSourceMemberVariable( mSizeJitter, gen ); OnSettingChanged(); }
+        void SetSizeJitter( float value ) { mSizeJitter = value; OnSettingChanged(); }
+
     protected:
+        // Every setter calls this, the implementation is chosen for the settings
+        virtual void OnSettingChanged() = 0;
+
         HybridSource mMinkowskiP = 1.5f;
         HybridSource mGridJitter = 1.0f;
         HybridSource mSizeJitter = 0.f;
@@ -62,7 +66,7 @@ namespace FastNoise
 
         static const int kMaxDistanceCount = 4;
 
-        void SetValueIndex( int value ) { mValueIndex = std::min( std::max( value, 0 ), kMaxDistanceCount - 1 ); }
+        void SetValueIndex( int value ) { mValueIndex = std::min( std::max( value, 0 ), kMaxDistanceCount - 1 ); OnSettingChanged(); }
 
     protected:
         int mValueIndex = 0;
@@ -101,9 +105,9 @@ namespace FastNoise
 
         static const int kMaxDistanceCount = 4;
 
-        void SetDistanceIndex0( int value ) { mDistanceIndex0 = std::min( std::max( value, 0 ), kMaxDistanceCount - 1 ); }
-        void SetDistanceIndex1( int value ) { mDistanceIndex1 = std::min( std::max( value, 0 ), kMaxDistanceCount - 1 ); }
-        void SetReturnType( ReturnType value ) { mReturnType = value; }
+        void SetDistanceIndex0( int value ) { mDistanceIndex0 = std::min( std::max( value, 0 ), kMaxDistanceCount - 1 ); OnSettingChanged(); }
+        void SetDistanceIndex1( int value ) { mDistanceIndex1 = std::min( std::max( value, 0 ), kMaxDistanceCount - 1 ); OnSettingChanged(); }
+        void SetReturnType( ReturnType value ) { mReturnType = value; OnSettingChanged(); }
 
     protected:
         ReturnType mReturnType = ReturnType::Index0;

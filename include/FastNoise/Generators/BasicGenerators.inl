@@ -131,7 +131,11 @@ class FastSIMD::DispatchClass<DistanceToPoint, SIMD> final : public virtual Dist
             return CalcDistance( mDistanceFunction, float32v( mMinkowskiP.constant ), ( pos - float32v( mPoint[I].constant ) )... );
         }
 
-        float32v minkowskiP = GetMinkowskiP( mDistanceFunction, mMinkowskiP, seed, pos... );
+        float32v minkowskiP( 0 );
+        if( mDistanceFunction == DistanceFunction::Minkowski ) // Not evaluated if it isn't used
+        {
+            minkowskiP = this->GetSourceValue( mMinkowskiP, seed, pos... );
+        }
 
         // Braced init evaluates left to right; expanding into the call is right to left on the MS ABI, which changes fast-math output
         float32v offsetPos[] = { ( pos - this->GetSourceValue( mPoint[I], seed, pos... ) )... };

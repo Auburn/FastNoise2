@@ -12,6 +12,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "FastNoise/FastNoise.h"
@@ -25,9 +26,15 @@ using FastNoise::SmartNode;
 using FastSIMD::FeatureSet;
 using NodeFn = std::function<SmartNode<>( FeatureSet )>;
 
+#ifdef FASTNOISE_STRICT_FP // Feature sets match exactly
+static constexpr bool kStrict = true;
+static float kTolerance = 0, kNearStep = 0;
+#else
+static constexpr bool kStrict = false;
 static float kTolerance = 2e-3f;
+static float kNearStep = 1.f / 32; // 3e-4 cells at the default feature scale: InvSqrt() estimates differ by up to 4e-4
+#endif
 static constexpr int kSeed = 1337; // With other seeds or hashes rows of Max Axis, Manhattan and Hybrid can fail by chance: distances tie, and moving by kNearStep doesn't break such a tie
-static constexpr float kNearStep = 1.f / 32; // 3e-4 cells at the default feature scale: InvSqrt() estimates differ by up to 4e-4
 
 struct Points
 {
@@ -116,7 +123,7 @@ struct Checker
             float nearLo = std::isfinite( r ) ? r : INFINITY, nearHi = std::isfinite( r ) ? r : -INFINITY;
             bool nearInvalid = !std::isfinite( r );
             // The positions next to it, repeated to whole vectors: evaluated like the reference, not by another way that is tested here
-            std::vector<float> nearPos[4], nearOut( 64 );
+            std::vector<float> nearPos[4], nearOut( kNearStep == 0 ? 0 : 64 );
             for( int n = 0; n < (int)nearOut.size(); n++ )
             {
                 for( int a = 0; a < 4; a++ )
@@ -237,7 +244,7 @@ struct Checker
                 row( "single", out, some );
             }
         }
-        if( refNode->GetMetadata().name != std::string( "White" ) ) // Hashes the position bits, needs GenTileable2D()'s exact sin and cos
+        if( kStrict || refNode->GetMetadata().name != std::string( "White" ) ) // Hashes the position bits, needs GenTileable2D()'s exact sin and cos
         {
             Tileable( name, make, refNode, levels, 61 );
             Tileable( name, make, refNode, levels, 64 ); // Rows of whole vectors
@@ -246,6 +253,10 @@ struct Checker
 
     void Tileable( const std::string& name, const NodeFn& make, const SmartNode<>& refNode, const std::vector<FeatureSet>& levels, int width )
     {
+        if( kNearStep == 0 && !kStrict )
+        {
+            return; // The sin and cos of the reference aren't exactly those of GenTileable2D()
+        }
         constexpr int kHeight = 32;
         constexpr double kStep = 8, kTau = 6.283185307179586;
         std::vector<float> pos[4], ref( width * kHeight ), out( ref.size() );
@@ -260,7 +271,14 @@ struct Checker
                 pos[a].push_back( p[a] );
             }
         }
-        Array( refNode, 4, pos, 0, (int)ref.size(), ref.data() );
+        if( kStrict )
+        {
+            refNode->GenTileable2D( ref.data(), width, kHeight, (float)kStep, (float)kStep, kSeed );
+        }
+        else
+        {
+            Array( refNode, 4, pos, 0, (int)ref.size(), ref.data() );
+        }
         for( FeatureSet level : levels )
         {
             auto minMax = make( level )->GenTileable2D( out.data(), width, kHeight, (float)kStep, (float)kStep, kSeed );
@@ -287,6 +305,10 @@ int main( int argc, char** argv )
         {
             levels.push_back( level );
         }
+    }
+    if( kStrict && levels.back() == FeatureSet::AARCH64 ) // FastSIMD divides with an estimate on NEON, the two can't match exactly
+    {
+        levels = { FeatureSet::AARCH64 };
     }
 
     Checker checker;
@@ -383,6 +405,21 @@ int main( int argc, char** argv )
             }
         }
     }
+
+    // Without jitter distances are often equal, every way has to pick the same cell. Not for Minkowski, there they are only nearly equal
+    float nearStep = std::exchange( kNearStep, 0.f );
+    for( auto distance : { FastNoise::DistanceFunction::EuclideanSquared, FastNoise::DistanceFunction::Manhattan, FastNoise::DistanceFunction::Hybrid, FastNoise::DistanceFunction::MaxAxis } )
+    {
+        check( std::string( "CellularValue Grid Jitter=0 " ) + FastNoise::kDistanceFunction_Strings[(int)distance], [&]( FeatureSet f ) {
+            auto cellular = FastNoise::New<FastNoise::CellularValue>( f );
+            cellular->SetScale( 128 ); // Exact positions
+            cellular->SetGridJitter( 0 );
+            cellular->SetValueIndex( 3 );
+            cellular->SetDistanceFunction( distance );
+            return SmartNode<>( cellular );
+        } );
+    }
+    kNearStep = nearStep;
 
     // Wider than the position tables that GenTileable2D() has on the stack
     if( std::string( "Simplex" ).find( filter ) != std::string::npos )

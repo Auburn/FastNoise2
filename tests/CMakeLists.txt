@@ -37,4 +37,8 @@ target_link_libraries(FastNoiseConsistency
     FastNoise
 )
 
+if(FASTNOISE2_STRICT_FP)
+    target_compile_definitions(FastNoiseConsistency PRIVATE FASTNOISE_STRICT_FP)
+endif()
+
 add_test(NAME FastNoiseConsistency COMMAND FastNoiseConsistency)
