@@ -54,7 +54,7 @@ namespace FastNoise
         F skewed[N] = { ( pos[AXIS] + skewDelta )... };
         F base[N] = { FS::Floor( skewed[AXIS] )... };
 
-        return { { ( skewed[AXIS] - base[AXIS] )... }, { ( FloorToInt( skewed[AXIS], base[AXIS] ) * I( Primes::Lookup[AXIS] ) )... } };
+        return { { ( skewed[AXIS] - base[AXIS] )... }, { PrimeCoord( FloorToInt( skewed[AXIS], base[AXIS] ), AXIS )... } };
     }
 
     // SuperSimplex sums the closest lattice point and its neighbours. A neighbour moves a subset of the axes by one lattice step,

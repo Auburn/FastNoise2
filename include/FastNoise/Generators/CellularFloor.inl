@@ -213,7 +213,7 @@ namespace FastNoise
             for( int d = 0; d < D; d++ )
             {
                 int32v seed = d == 0 ? in.seed : int32v( 0 );
-                int32v primed = cell[d] * int32v( Primes::Lookup[d] );
+                int32v primed = PrimeCoord( cell[d], d );
                 grid.primed[d][0] = primed ^ seed;
                 grid.primed[d][1] = ( primed + int32v( Primes::Lookup[d] ) ) ^ seed;
             }

@@ -13,6 +13,10 @@ namespace FastNoise
         static constexpr int W = (int)0xF7A62279;
 
         static constexpr int Lookup[] = { X,Y,Z,W };
+
+        // Without it many lattice points have the same or the negated hash key as their mirror image at the origin, and noises repeat
+        // themselves there. With it the mirror centre is almost 100 million cells away
+        static constexpr int Start = 0x5F356495;
     }
 
     namespace HashMultiplier
@@ -113,6 +117,13 @@ namespace FastNoise
         }
     }
 
+    // The primed coordinate of a cell on an axis, a step to the next cell adds Primes::Lookup[axis]
+    template<typename I>
+    FS_FORCEINLINE static I PrimeCoord( I cell, int axis )
+    {
+        return cell * I( Primes::Lookup[axis] ) + I( Primes::Start );
+    }
+
     // The hash and interpolation helpers are templated on the register type so they also work on the native
     // halves of float32v (.v0/.v1), for generators that evaluate each half separately to reduce register pressure
 
@@ -124,47 +135,19 @@ namespace FastNoise
         return ( key >> 15 ) ^ key;
     }
 
-    template<typename I, typename... P>
-    FS_FORCEINLINE static I HashPrimes( I seed, P... primedPos )
+    // Each bit only depends on the key bits up to it: the top bits are the best mixed, the low bits repeat every few cells
+    template<typename I>
+    FS_FORCEINLINE static I HashPrimesHB( I key )
     {
-        return HashPrimes( seed ^ ( primedPos ^ ... ) );
-    }
-
-    template<typename I, typename... P>
-    FS_FORCEINLINE static I HashPrimesHB( I seed, P... primedPos )
-    {
-        I hash = seed;
-        hash ^= ( primedPos ^ ... );
-
-        hash *= I( HashMultiplier::A );
-        return hash;
+        return key * I( HashMultiplier::A );
     }
 
     template<typename I, typename... P>
     FS_FORCEINLINE static auto GetValueCoord( I seed, P... primedPos )
     {
-        I hash = seed;
-        hash ^= (primedPos ^ ...);
+        I key = seed ^ ( primedPos ^ ... );
 
-        if constexpr( ( I::FeatureFlags & FastSIMD::FeatureFlag::x86 ) && !( I::FeatureFlags & FastSIMD::FeatureFlag::SSE41 ) )
-        {
-            // SSE2 has no 32 bit multiply, each one is emulated with pmuludq on the even and odd lanes plus a repack.
-            // pmuludq only reads the low half of each 64 bit lane, so both multiplies can run before a single repack
-            hash = FS::NativeExec<I>( []( auto h, auto a )
-            {
-                auto hOdd = _mm_srli_epi64( h, 32 );
-                auto even = _mm_mul_epu32( _mm_mul_epu32( h, h ), a );
-                auto odd = _mm_mul_epu32( _mm_mul_epu32( hOdd, hOdd ), a );
-
-                // [ e0, e2, o1, o3 ] -> [ e0, o1, e2, o3 ]
-                return _mm_shuffle_epi32( _mm_castps_si128( _mm_shuffle_ps( _mm_castsi128_ps( even ), _mm_castsi128_ps( odd ), 0x88 ) ), 0xD8 );
-            }, hash, I( HashMultiplier::A ) );
-        }
-        else
-        {
-            hash *= hash * I( HashMultiplier::A );
-        }
-        return FS::Convert<float>( hash );
+        return FS::Convert<float>( key * key );
     }
 
     template<typename F>

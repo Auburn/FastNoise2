@@ -120,7 +120,7 @@ namespace FastNoise
             xOffset( xOffset ), offsetX{ cellOffset[0], cellOffset[0] - F( 1 ) }
         {
             ( ( offset[AXIS] = LatticeBlockNative( cellOffset[AXIS] ) ), ... );
-            ( ( primed[AXIS] = ( AXIS ? LatticeBlockNative( cell[AXIS] ) : LatticeBlockBroadcast( cell[0] ) ) * NI( Primes::Lookup[AXIS] ) ), ... );
+            ( ( primed[AXIS] = PrimeCoord<NI>( AXIS ? LatticeBlockNative( cell[AXIS] ) : LatticeBlockBroadcast( cell[0] ), AXIS ) ), ... );
             tableSeed = LatticeBlockNative( seed ) ^ PrimedCorners<0, true>();
         }
 

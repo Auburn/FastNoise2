@@ -3,6 +3,16 @@
 
 namespace FastNoise
 {
+    // GetGradientDotPerlin() is the dot product of an offset and a gradient, the top bits of a hash from HashPrimesHB() pick the gradient
+
+    // The value, negated if a bit of the index is set. The index is a hash shifted down once for all its uses: clang merges the shifts and
+    // the multiply of a hash into another multiply if a sign bit is shifted up from the hash itself
+    template<typename F, typename I>
+    FS_FORCEINLINE static F FlipSign( F value, I index, int bit )
+    {
+        return value ^ FS::Cast<float>( ( index << ( 31 - bit ) ) & I( 1 << 31 ) );
+    }
+
     // Functor because MSVC stops inlining FS_BIND_INTRINSIC lambdas in functions as large as Perlin 4D
     struct PermuteTwoTables
     {
@@ -31,6 +41,8 @@ namespace FastNoise
     template<typename F, typename I>
     FS_FORCEINLINE static F GetGradientDotPerlin( I hash, F fX, F fY, F fZ )
     {
+        hash >>= 32 - 4;
+
         if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
         {
             F gX = FS::NativeExec<F>( FS_BIND_INTRINSIC( _mm512_permutexvar_ps ), hash, FS::Constant<float>( 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0 ) );
@@ -80,12 +92,7 @@ namespace FastNoise
             }
             else
             {
-                // if h1 then -u else u
-                // if h2 then -v else v
-                F h1 = FS::Cast<float>( hash << 31 );
-                F h2 = FS::Cast<float>( ( hash >> 1 ) << 31 );
-                // then add them
-                return ( u ^ h1 ) + ( v ^ h2 );
+                return FlipSign( u, hash, 0 ) + FlipSign( v, hash, 1 );
             }
         }
     }
@@ -95,6 +102,7 @@ namespace FastNoise
     {
         // ( 1+R2, 1 ) ( -1-R2, 1 ) ( 1+R2, -1 ) ( -1-R2, -1 )
         // ( 1, 1+R2 ) ( 1, -1-R2 ) ( -1, 1+R2 ) ( -1, -1-R2 )
+        hash >>= 32 - 3;
 
         if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
         {
@@ -114,8 +122,8 @@ namespace FastNoise
         }
         else
         {
-            fX ^= FS::Cast<float>( hash << 31 );
-            fY ^= FS::Cast<float>( ( hash >> 1 ) << 31 );
+            fX = FlipSign( fX, hash, 0 );
+            fY = FlipSign( fY, hash, 1 );
 
             F u = FS::SelectHighBit( hash << 29, fY, fX );
             F v = FS::SelectHighBit( hash << 29, fX, fY );
@@ -128,6 +136,8 @@ namespace FastNoise
     template<typename F, typename I>
     FS_FORCEINLINE static F GetGradientDotPerlin( I hash, F fX, F fY, F fZ, F fW )
     {
+        hash >>= 32 - 5;
+
         if constexpr( F::FeatureFlags & FastSIMD::FeatureFlag::AVX512_F )
         {
             F gX = FS::NativeExec<F>( PermuteTwoTables{}, FS::Constant<float>( 0, 0, 0, 0, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1 ), hash, FS::Constant<float>( 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1 ) );
@@ -172,11 +182,7 @@ namespace FastNoise
             }
             else
             {
-                F aSign = FS::Cast<float>( hash << 31 );
-                F bSign = FS::Cast<float>( ( hash >> 1 ) << 31 );
-                F cSign = FS::Cast<float>( ( hash >> 2 ) << 31 );
-
-                return ( a ^ aSign ) + ( ( b ^ bSign ) + ( c ^ cSign ) );
+                return FlipSign( a, hash, 0 ) + ( FlipSign( b, hash, 1 ) + FlipSign( c, hash, 2 ) );
             }
         }
     }

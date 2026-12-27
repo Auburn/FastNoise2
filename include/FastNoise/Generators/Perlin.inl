@@ -19,7 +19,7 @@ namespace FastNoise
         template<typename I>
         FS_FORCEINLINE static I Hash( I seed, I primed )
         {
-            return HashPrimes( seed, primed );
+            return HashPrimesHB( seed ^ primed );
         }
 
         template<typename I, typename... F>

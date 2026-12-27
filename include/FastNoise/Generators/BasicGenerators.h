@@ -41,7 +41,7 @@ namespace FastNoise
 
     /** @brief Mixin that adds a seed offset to a generator.
      *
-     *  The seed offset is added to the generation seed before this node evaluates,
+     *  The seed offset changes the generation seed before this node evaluates,
      *  but does not propagate to child source nodes. This is useful when you have
      *  multiple nodes of the same type and want each to produce different output
      *  from the same base seed.
@@ -52,16 +52,16 @@ namespace FastNoise
     class Seeded : public virtual PARENT
     {
     public:
-        /** @brief Set an offset that is added to the seed before generation.
+        /** @brief Set an offset that gives this node another seed. Offset 1 is not the same as the next seed.
          *  @param value  Seed offset. Does not affect seeds passed to child nodes.
          */
         void SetSeedOffset( int value )
         {
-            mSeedOffset = value;
+            mSeedOffset = SeedSteps( value );
         }
 
     protected:
-        int mSeedOffset = 0; ///< Offset added to the seed for this node only.
+        int mSeedOffset = 0; ///< Added to the seed for this node only, SeedSteps() of the offset that was set.
     };
 
 #ifdef FASTNOISE_METADATA
@@ -71,7 +71,7 @@ namespace FastNoise
         MetadataT()
         {
             this->AddVariable( { "Seed Offset",
-                "This value is added to the seed before generation\n"
+                "Changes the seed of this node, offset 1 is not the same as the next seed\n"
                 "Doesn't affect the seed passed to child nodes\n"
                 "Useful if you have multiple nodes of the same type and want them to give different outputs" }, 0, &Seeded<PARENT>::SetSeedOffset );
         }

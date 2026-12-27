@@ -53,7 +53,7 @@ protected:
             }
             amp *= gain;
             freq *= lacunarity;
-            seed -= int32v( -1 );
+            seed += int32v( SeedSteps( 1 ) );
         }
     }
 };
