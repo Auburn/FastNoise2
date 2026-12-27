@@ -39,7 +39,6 @@ struct Points
 
     Points( int d, std::array<int, 4> counts, std::array<float, 4> steps ) : dims( d )
     {
-        // Power of two steps and offsets: every way to compute the positions gives exactly the same floats
         for( int a = 0; a < 4; a++ )
         {
             count[a] = counts[a];
@@ -80,6 +79,7 @@ static FastNoise::OutputMinMax Array( const SmartNode<>& node, int dims, const s
                        node->GenPositionArray4D( out, count, x, y, z, w, 0, 0, 0, 0, kSeed );
 }
 
+// Power of two steps and offsets: every way to compute the positions gives exactly the same floats
 static const Points kPoints[] = { { 2, { 96, 24, 1, 1 }, { 8, 32, 0, 0 } }, { 3, { 64, 8, 5, 1 }, { 8, 32, 64, 0 } }, { 4, { 64, 4, 3, 3 }, { 8, 32, 64, 64 } } };
 
 struct Checker
@@ -395,6 +395,62 @@ int main( int argc, char** argv )
         root->SetRHS( add );
         return SmartNode<>( root );
     } );
+
+    // Nothing to generate: no output is written, the range is empty and the call returns
+    for( FeatureSet level : levels )
+    {
+        SmartNode<> node = leaf( level );
+        std::vector<float> out( 256, 7.f ), pos( 256 );
+        const float* p = pos.data();
+        float* o = &out[128];
+        bool ok = true;
+
+        for( auto c : { std::array<int, 2>{ 0, 4 }, { 4, 0 }, { -2, 4 }, { -2, -20 }, { 0, 0 } } )
+        {
+            for( FastNoise::OutputMinMax range : { node->GenUniformGrid2D( o, 0, 0, c[0], c[1], 1, 1, kSeed ), node->GenUniformGrid3D( o, 0, 0, 0, c[0], 4, c[1], 1, 1, 1, kSeed ),
+                                                   node->GenUniformGrid4D( o, 0, 0, 0, 0, 4, c[0], 4, c[1], 1, 1, 1, 1, kSeed ), node->GenTileable2D( o, c[0], c[1], 1, 1, kSeed ),
+                                                   node->GenPositionArray2D( o, std::min( c[0], 0 ), p, p, 0, 0, kSeed ), node->GenPositionArray4D( o, std::min( c[1], 0 ), p, p, p, p, 0, 0, 0, 0, kSeed ) } )
+            {
+                ok &= range.min > range.max;
+            }
+        }
+        ok &= std::all_of( out.begin(), out.end(), []( float f ) { return f == 7.f; } );
+        checker.rows++;
+        checker.failedRows += !ok;
+        if( !ok )
+        {
+            printf( "FAIL %s: output or range for empty counts\n", FastSIMD::GetFeatureSetString( level ) );
+        }
+    }
+
+    // White hashes the bits of its positions, and the size of a grid picks the code that computes them: it has to round the same way
+    for( const Points& points : { Points( 2, { 32, 24, 1, 1 }, { 1.7f, 1.7f, 0, 0 } ), Points( 3, { 32, 24, 24, 1 }, { 1.7f, 1.7f, 1.7f, 0 } ), Points( 4, { 32, 24, 24, 24 }, { 1.7f, 1.7f, 1.7f, 1.7f } ) } )
+    {
+        for( FeatureSet level : levels )
+        {
+            SmartNode<> node = FastNoise::New<FastNoise::White>( level );
+            std::vector<float> full( points.Size() ), part( points.Size() );
+            Grid( node, points, 32, full.data() );
+
+            for( int width : { 31, 4 } )
+            {
+                Grid( node, points, width, part.data() );
+
+                int count = points.Size() / 32 * width, bad = 0;
+                for( int i = 0; i < count; i++ )
+                {
+                    bad += part[i] != full[i / width * 32 + i % width];
+                }
+                checker.rows++;
+                checker.values += count;
+                checker.failedRows += bad != 0;
+                if( bad )
+                {
+                    printf( "FAIL White %dD %s: %d of %d values are different in a grid %d wide\n", points.dims, FastSIMD::GetFeatureSetString( level ), bad, count, width );
+                }
+            }
+        }
+    }
 
     printf( "%d rows, %zu values, %zu next to a cell border, %d rows failed\n", checker.rows, checker.values, checker.flips, checker.failedRows );
     return checker.failedRows != 0;
