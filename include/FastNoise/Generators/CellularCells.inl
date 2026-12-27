@@ -20,35 +20,41 @@
 
 namespace FastNoise
 {
-    // Hash of a cell, key = seed ^ the primed coordinates of the cell's centre, see PrimeCoord()
+    // Hash of a cell, key = seed ^ the primed coordinates of the cell's centre, see PrimeCoord(). The high half is folded into the low half,
+    // that repeats every few cells on its own
     // What the bits of a hash are used for is only known to CellPointDirection(), CellSizeJitter() and CellValue()
     template<typename I>
     FS_FORCEINLINE static I CellHash( I key )
     {
-        return key * I( HashMultiplier::A );
+        I hash = HashPrimesHB( key );
+        return hash ^ FS::BitShiftRightZeroExtend( hash, 16 );
     }
 
     // Direction from a cell's centre to its feature point, returns 1 / its length
+    // Each axis has a field of hash bits, shifted to the top of a signed integer so that it is centred on 0. The bits below only add a
+    // little noise. On x the first one is always set, half a step of the field: the length is never 0
     template<int D, typename I, typename F>
     FS_FORCEINLINE static F CellPointDirection( I hash, F* direction )
     {
         if constexpr( D == 2 )
         {
-            direction[0] = FS::Convert<float>( hash & I( 0x7ff ) ) - F( 0x7ff / 2.0f );
-            direction[1] = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 21 ) ) - F( 0x7ff / 2.0f );
+            direction[0] = FS::Convert<float>( ( hash << 21 ) | I( 1 << 20 ) );
+            direction[1] = FS::Convert<float>( hash );
         }
         else if constexpr( D == 3 )
         {
-            direction[0] = FS::Convert<float>( hash & I( 0x3ff ) ) - F( 0x3ff / 2.0f );
-            direction[1] = FS::Convert<float>( ( hash >> 11 ) & I( 0x3ff ) ) - F( 0x3ff / 2.0f );
-            direction[2] = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 22 ) ) - F( 0x3ff / 2.0f );
+            direction[0] = FS::Convert<float>( ( hash << 22 ) | I( 1 << 21 ) );
+            direction[1] = FS::Convert<float>( hash << 11 );
+            direction[2] = FS::Convert<float>( hash );
         }
         else
         {
-            direction[0] = FS::Convert<float>( hash & I( 0xff ) ) - F( 0xff / 2.0f );
-            direction[1] = FS::Convert<float>( ( hash >> 8 ) & I( 0xff ) ) - F( 0xff / 2.0f );
-            direction[2] = FS::Convert<float>( ( hash >> 16 ) & I( 0xff ) ) - F( 0xff / 2.0f );
-            direction[3] = FS::Convert<float>( FS::BitShiftRightZeroExtend( hash, 24 ) ) - F( 0xff / 2.0f );
+            // z and w are the high half. x and y can't be the low half, x ^ z and y ^ w would still repeat every few cells
+            I square = hash * hash;
+            direction[0] = FS::Convert<float>( square | I( 1 << 23 ) );
+            direction[1] = FS::Convert<float>( square << 8 );
+            direction[2] = FS::Convert<float>( hash << 8 );
+            direction[3] = FS::Convert<float>( hash );
         }
 
         F lengthSqr = direction[0] * direction[0];
@@ -69,11 +75,11 @@ namespace FastNoise
         return FS::Convert<float>( ( D == 2 ? hash >> 11 : hash ) & int32v( kCellSizeJitterMax<D> ) );
     }
 
-    // The value of a cell that CellularValue outputs, in [-kValueBounds, kValueBounds]. The top bits of the hash itself are already
-    // a coordinate of the feature point, the top bits of its square depend on all of its bits
+    // The value of a cell that CellularValue outputs, in [-kValueBounds, kValueBounds]. Hashed again, the top bits of the hash and of its
+    // square are coordinates of the feature point
     FS_FORCEINLINE static float32v CellValue( int32v hash )
     {
-        return FS::Convert<float>( hash * hash );
+        return FS::Convert<float>( HashPrimesHB( hash ) );
     }
 
     // Distance of the feature points from their cell's centre, at grid jitter 1
